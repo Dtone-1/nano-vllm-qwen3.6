@@ -35,17 +35,17 @@ Legend: `[x]` complete, `[>]` active, `[ ]` pending.
 
 ## Milestone D - policy, SnapKV, slots, and events
 
-- [>] Add immutable request/event dataclasses and exactly-once progress state.
-- [ ] Add deterministic periodic/top-k pure policy.
-- [ ] Add GQA/MQA-aware SnapKV selection with required tokens.
-- [ ] Add block-table-based slot mapping and overlap-safe K/V compaction.
-- [ ] Add CPU tests and CUDA-specific conditional tests.
-- [ ] Commit:
+- [x] Add immutable request/event dataclasses and exactly-once progress state.
+- [x] Add deterministic periodic/top-k pure policy.
+- [x] Add GQA/MQA-aware SnapKV selection with required tokens.
+- [x] Add block-table-based slot mapping and overlap-safe K/V compaction.
+- [x] Add CPU tests and CUDA-specific conditional tests.
+- [x] Commit:
   `feat(kv-compress): add snapkv policy and paged slot compaction`.
 
 ## Milestone E - context and decode metadata
 
-- [ ] Carry projected physical lengths, block tables and requests in Context.
+- [>] Carry projected physical lengths, block tables and requests in Context.
 - [ ] Keep logical positions separate from physical slots/cache lengths.
 - [ ] Keep TP request serialization identical across ranks.
 - [ ] Add pure metadata construction tests.

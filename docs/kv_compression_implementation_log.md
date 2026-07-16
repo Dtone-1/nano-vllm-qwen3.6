@@ -195,3 +195,82 @@ git diff --check
   multi-rank TP, multimodal inference or output-quality result is claimed for
   this milestone. Those validations remain pending until the required CUDA
   runtime and model weights are available.
+
+## Milestone D - 2026-07-16
+
+### Completed
+
+- Added immutable, slotted and pickle-safe `KVCompressionRequest`,
+  `KVCompressionEvent` and `KVCompressionProgress` records. Request geometry,
+  required-token coverage, strict shrink semantics and layer masks are
+  validated at construction time.
+- Added pure, idempotent progress transitions. A request-level event becomes
+  available only after every real KV layer bit is complete and can be taken
+  exactly once, without module-global mutable state.
+- Added a deterministic decode-period/top-k policy. It filters shared or
+  already-pending requests, uses the oldest eligible uncompressed frontier,
+  preserves configured sink tokens and the post-window tail, requires the
+  current decode token when it lies in the window, and allocates request IDs
+  only for selected candidates.
+- Added GQA/MQA-aware SnapKV scoring. Softmax is evaluated independently for
+  each query head before query groups and KV heads are reduced, optional odd
+  smoothing preserves score length, required indices consume the keep budget,
+  stable ties prefer earlier tokens and output indices are chronological.
+- Added physical-KV-ordinal to paged-cache-slot mapping for scalar and batched
+  inputs. Every source and destination position is mapped independently through
+  the block table; no contiguous physical block-ID assumption remains.
+- Added overlap-safe K/V compaction by gather-and-clone before scatter. Prefix
+  positions remain untouched, kept window tokens are followed by the complete
+  tail, and non-contiguous block tables such as `[7, 23, 2, 41, 9]` are covered.
+- Hardened the low-level compactor to reject missing required tokens, duplicate
+  logical destinations and duplicate physical source/destination mappings.
+  These checks prevent a caller error from silently discarding the current
+  decode KV or aliasing two logical blocks.
+- Added focused CPU coverage for request/event lifecycle, policy ordering,
+  GQA/MQA math, stable selection, smoothing, non-contiguous slot mapping,
+  same-block and exact-boundary layouts, overlap safety and K/V synchronization.
+  Added conditional CUDA parity tests for GQA selection and non-contiguous
+  compaction.
+
+### Files added
+
+```text
+nanovllm/kv_compression/__init__.py
+nanovllm/kv_compression/events.py
+nanovllm/kv_compression/policy.py
+nanovllm/kv_compression/snapkv.py
+nanovllm/kv_compression/slots.py
+tests/test_kv_compression_events.py
+tests/test_kv_compression_policy.py
+tests/test_kv_compression_snapkv.py
+tests/test_kv_compression_slots.py
+```
+
+### Commands and real results
+
+```text
+D:\software\python3.11.9\python.exe -m unittest \
+  tests.test_kv_compression_events tests.test_kv_compression_policy \
+  tests.test_kv_compression_snapkv tests.test_kv_compression_slots -v
+  PASS: 35 tests, 2 CUDA tests skipped because CUDA is unavailable
+
+D:\software\python3.11.9\python.exe -m unittest discover -s tests -v
+  PASS: 78 tests, 2 CUDA tests skipped because CUDA is unavailable
+
+D:\software\python3.11.9\python.exe -m compileall -q nanovllm tests examples
+  PASS
+
+git diff --check
+  PASS: no whitespace errors
+```
+
+### Environment and unverified items
+
+- The two CUDA parity tests are present and executable but were skipped by
+  `torch.cuda.is_available() == False` under the installed CPU-only PyTorch.
+- This milestone validates pure selection and cache-movement mechanics. It does
+  not yet claim that ModelRunner metadata, FlashAttention execution, CUDA Graph
+  gating, TP synchronization or the scheduler event loop are integrated; those
+  are the next milestones.
+- No GPU/model, multi-rank TP, multimodal inference or output-quality result is
+  claimed.
