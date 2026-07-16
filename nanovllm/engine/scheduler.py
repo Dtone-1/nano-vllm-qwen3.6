@@ -28,6 +28,7 @@ class Scheduler:
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.is_hybrid = config.is_hybrid
+        self.prefix_cache_enabled = config.prefix_cache_enabled
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.state_slot_manager = StateSlotManager(config.max_state_slots) if config.max_state_slots > 0 else None
         self.waiting: deque[Sequence] = deque()
@@ -46,7 +47,6 @@ class Scheduler:
         # prefill
         while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.waiting[0]
-            num_tokens = max(seq.num_tokens - seq.num_cached_tokens, 1)
             remaining = self.max_num_batched_tokens - num_batched_tokens
             if remaining == 0 or (not seq.block_table and not self.block_manager.can_allocate(seq)):    # no budget
                 break
@@ -54,10 +54,19 @@ class Scheduler:
             if self.state_slot_manager is not None and seq.state_slot_id == -1:
                 if not self.state_slot_manager.can_allocate():
                     break
+            if not seq.block_table:
+                self.block_manager.allocate(seq, disable_prefix_cache=not self.prefix_cache_enabled)
+                prefix_kv_end = min(
+                    seq.num_cached_tokens,
+                    seq.num_tokens - int(seq.num_completion_tokens > 0),
+                )
+                if prefix_kv_end > seq.kv_num_tokens:
+                    seq.commit_kv_tokens(prefix_kv_end - seq.kv_num_tokens)
+            # Prefix allocation may advance num_cached_tokens, so derive the
+            # actual prefill work only after allocation.
+            num_tokens = max(seq.num_tokens - seq.num_cached_tokens, 1)
             if remaining < num_tokens and scheduled_seqs:    # only allow chunked prefill for the first seq
                 break
-            if not seq.block_table:
-                self.block_manager.allocate(seq, disable_prefix_cache=self.is_hybrid)
             # Allocate state slot if needed
             if self.state_slot_manager is not None and seq.state_slot_id == -1:
                 seq.state_slot_id = self.state_slot_manager.allocate()
@@ -91,6 +100,7 @@ class Scheduler:
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
         self.block_manager.deallocate(seq)
+        seq.reset_kv_state()
         # Free state slot on preemption (state will be recomputed on re-prefill)
         if self.state_slot_manager is not None and seq.state_slot_id != -1:
             self.state_slot_manager.deallocate(seq.state_slot_id)
@@ -100,16 +110,29 @@ class Scheduler:
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
         for seq, token_id in zip(seqs, token_ids):
             if is_prefill:
+                start = min(seq.num_cached_tokens, seq.num_tokens - 1)
+                physical_limit = (
+                    seq.num_tokens - int(seq.num_completion_tokens > 0)
+                )
+                physical_end = min(
+                    start + seq.num_scheduled_tokens,
+                    physical_limit,
+                )
+                if physical_end > seq.kv_num_tokens:
+                    seq.commit_kv_tokens(physical_end - seq.kv_num_tokens)
                 seq.num_cached_tokens = min(seq.num_cached_tokens + seq.num_scheduled_tokens, seq.num_tokens)
                 if seq.num_cached_tokens < seq.num_tokens or seq.num_completion_tokens > 0:    # chunked prefill or re prefill after preemption
                     seq.num_scheduled_tokens = 0
                     continue
+            else:
+                seq.commit_kv_tokens(1)
             seq.append_token(token_id)
             seq.num_cached_tokens += 1
             seq.num_scheduled_tokens = 0
             if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
                 seq.status = SequenceStatus.FINISHED
                 self.block_manager.deallocate(seq)
+                seq.reset_kv_state()
                 if self.state_slot_manager is not None and seq.state_slot_id != -1:
                     self.state_slot_manager.deallocate(seq.state_slot_id)
                     seq.state_slot_id = -1

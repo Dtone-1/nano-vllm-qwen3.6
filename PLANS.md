@@ -17,16 +17,16 @@ Legend: `[x]` complete, `[>]` active, `[ ]` pending.
 
 ## Milestone B - configuration and dual-length sequence state
 
-- [>] Add disabled-by-default compression options and validation.
-- [ ] Reject MTP plus compression and explicitly disable prefix sharing.
-- [ ] Add serialized logical/physical KV length and transient request state.
-- [ ] Cover chunked-prefill and logical-length invariants.
-- [ ] Commit:
+- [x] Add disabled-by-default compression options and validation.
+- [x] Reject MTP plus compression and explicitly disable prefix sharing.
+- [x] Add serialized logical/physical KV length and transient request state.
+- [x] Cover chunked-prefill and logical-length invariants.
+- [x] Commit:
   `feat(kv-compress): add configuration and dual-length sequence state`.
 
 ## Milestone C - physical KV block management
 
-- [ ] Allocate decode blocks from projected physical KV length.
+- [>] Allocate decode blocks from projected physical KV length.
 - [ ] Add exclusivity validation and event-time tail release.
 - [ ] Preserve the original prefix-cache path while compression is disabled.
 - [ ] Cover block boundaries, same-block shrink, and non-contiguous IDs.

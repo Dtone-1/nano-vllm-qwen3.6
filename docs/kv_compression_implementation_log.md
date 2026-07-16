@@ -78,3 +78,65 @@ D:\software\python3.11.9\python.exe -m unittest discover -v
 - GPU/model, multi-rank TP, CUDA Graph replay, multimodal inference and output
   quality remain unexecuted at this milestone. Exact commands will be kept in
   the final test report.
+
+## Milestone B - 2026-07-16
+
+### Completed
+
+- Added disabled-by-default KV compression configuration fields:
+  `kv_compress_enabled`, `kv_compress_period`, `kv_compress_topk`,
+  `kv_compress_window_blocks`, `kv_compress_keep_ratio`,
+  `kv_compress_smoothing_window`, `kv_compress_sink_tokens` and
+  `kv_compress_min_tokens`.
+- Added derived `kv_compress_window_tokens`, `kv_compress_keep_tokens`,
+  `prefix_cache_enabled` and `num_kv_layers` state, and propagated the
+  compression contract into the model text configuration.
+- Validated option types and ranges, odd smoothing-window size, minimum
+  compressible length, real full-attention KV-layer availability, and the
+  mutual exclusion of MTP and compression. Prefix sharing is disabled for
+  hybrid or compression-enabled configurations.
+- Split logical sequence length from physical full-attention KV length with
+  `kv_num_tokens`, `kv_uncompressed_start`, pending request state, exactly-once
+  compression progress, physical KV block properties, commit/apply helpers and
+  physical-state reset behavior.
+- Replaced the active Sequence wire state with a versioned dictionary while
+  retaining compatibility with legacy seven- and eight-item tuple states.
+  Logical length, physical KV length and transient compression fields survive
+  serialization without conflation.
+- Updated Scheduler prefill/decode accounting so chunked prefill commits only
+  KV entries actually computed, sampled tokens remain logical until the next
+  successful decode call, and physical state is reset on preemption or finish.
+- Added a re-prefill pending-token boundary test: after preemption and
+  recomputation, physical KV remains at logical length minus one, and the next
+  decode safely commits that pending token without exceeding logical length.
+- Moved prefill-work calculation after block allocation so prefix-cache hits
+  recompute the remaining work and physical KV length correctly. Compression
+  configurations explicitly request allocation without prefix sharing.
+
+### CPU environment
+
+- Installed the CPU-only test dependencies for Python 3.11.9, including
+  PyTorch `2.9.1+cpu`, Transformers `4.57.6`, pytest `9.1.1`, tqdm `4.68.4`,
+  NumPy `2.4.6` and xxhash `3.8.1`.
+
+### Commands and real results
+
+```text
+D:\software\python3.11.9\python.exe -m unittest discover -s tests -v
+  PASS: 23/23 tests
+
+D:\software\python3.11.9\python.exe -m compileall -q ...
+  PASS: target Python sources and tests compile
+
+git diff --check
+  PASS: no whitespace errors
+```
+
+### Environment and unverified items
+
+- These results cover the Milestone B CPU configuration, serialization,
+  Sequence invariants and Scheduler state-accounting tests only.
+- No GPU/model inference, CUDA Graph replay, FlashAttention, Triton,
+  multi-rank TP, multimodal inference or output-quality result is claimed for
+  this milestone. Those validations still require the CUDA runtime and model
+  weights described in the final test plan.

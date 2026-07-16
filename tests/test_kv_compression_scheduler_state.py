@@ -1,0 +1,214 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from nanovllm.engine.scheduler import Scheduler
+from nanovllm.engine.sequence import Sequence, SequenceStatus
+from nanovllm.sampling_params import SamplingParams
+
+
+class TrackingSequence(Sequence):
+
+    def __init__(self, token_ids, sampling_params):
+        super().__init__(token_ids, sampling_params)
+        self.commit_observations = []
+
+    def commit_kv_tokens(self, num_tokens: int):
+        self.commit_observations.append((num_tokens, self.num_tokens))
+        super().commit_kv_tokens(num_tokens)
+
+
+class SchedulerKVCompressionStateTests(unittest.TestCase):
+
+    def setUp(self):
+        self.original_block_size = Sequence.block_size
+        Sequence.block_size = 2
+
+    def tearDown(self):
+        Sequence.block_size = self.original_block_size
+
+    @staticmethod
+    def make_config(
+        *,
+        max_num_batched_tokens=8,
+        prefix_cache_enabled=True,
+        eos=-1,
+        block_size=2,
+    ):
+        return SimpleNamespace(
+            max_num_seqs=4,
+            max_num_batched_tokens=max_num_batched_tokens,
+            eos=eos,
+            is_hybrid=False,
+            prefix_cache_enabled=prefix_cache_enabled,
+            kv_compress_enabled=not prefix_cache_enabled,
+            num_kvcache_blocks=16,
+            kvcache_block_size=block_size,
+            max_state_slots=0,
+        )
+
+    @staticmethod
+    def make_sequence(token_ids, *, ignore_eos=True):
+        return TrackingSequence(
+            token_ids,
+            SamplingParams(max_tokens=16, ignore_eos=ignore_eos),
+        )
+
+    def test_two_chunked_prefills_commit_only_computed_tokens(self):
+        scheduler = Scheduler(self.make_config(max_num_batched_tokens=3))
+        seq = self.make_sequence([1, 2, 3, 4, 5, 6])
+        scheduler.add(seq)
+
+        seqs, is_prefill = scheduler.schedule()
+        self.assertTrue(is_prefill)
+        self.assertEqual(seqs, [seq])
+        self.assertEqual(seq.num_scheduled_tokens, 3)
+        scheduler.postprocess(seqs, [90], is_prefill=True)
+
+        self.assertEqual(seq.kv_num_tokens, 3)
+        self.assertEqual(seq.num_cached_tokens, 3)
+        self.assertEqual(seq.num_tokens, 6)
+        self.assertEqual(seq.status, SequenceStatus.WAITING)
+
+        seqs, is_prefill = scheduler.schedule()
+        self.assertTrue(is_prefill)
+        self.assertEqual(seq.num_scheduled_tokens, 3)
+        scheduler.postprocess(seqs, [91], is_prefill=True)
+
+        self.assertEqual(seq.commit_observations, [(3, 6), (3, 6)])
+        self.assertEqual(seq.kv_num_tokens, 6)
+        self.assertEqual(seq.num_tokens, 7)
+        self.assertEqual(seq.num_cached_tokens, 7)
+        self.assertEqual(seq.last_token, 91)
+        self.assertEqual(seq.status, SequenceStatus.RUNNING)
+
+    def test_prefill_sample_remains_logical_until_next_decode(self):
+        scheduler = Scheduler(self.make_config(max_num_batched_tokens=2))
+        seq = self.make_sequence([1, 2])
+        scheduler.add(seq)
+
+        seqs, is_prefill = scheduler.schedule()
+        scheduler.postprocess(seqs, [10], is_prefill=is_prefill)
+
+        self.assertEqual(seq.num_tokens, 3)
+        self.assertEqual(seq.num_cached_tokens, 3)
+        self.assertEqual(seq.kv_num_tokens, 2)
+
+        seq.commit_observations.clear()
+        seqs, is_prefill = scheduler.schedule()
+        self.assertFalse(is_prefill)
+        scheduler.postprocess(seqs, [11], is_prefill=False)
+
+        self.assertEqual(seq.commit_observations, [(1, 3)])
+        self.assertEqual(seq.kv_num_tokens, 3)
+        self.assertEqual(seq.num_tokens, 4)
+        self.assertEqual(seq.num_cached_tokens, 4)
+        self.assertEqual(seq.last_token, 11)
+
+    def test_preempt_resets_physical_kv_state(self):
+        scheduler = Scheduler(self.make_config(max_num_batched_tokens=2))
+        seq = self.make_sequence([1, 2])
+        scheduler.add(seq)
+        seqs, is_prefill = scheduler.schedule()
+        scheduler.postprocess(seqs, [10], is_prefill=is_prefill)
+
+        self.assertEqual(scheduler.running.popleft(), seq)
+        scheduler.preempt(seq)
+
+        self.assertEqual(seq.status, SequenceStatus.WAITING)
+        self.assertEqual(seq.kv_num_tokens, 0)
+        self.assertEqual(seq.num_cached_tokens, 0)
+        self.assertEqual(seq.block_table, [])
+        self.assertEqual(scheduler.waiting[0], seq)
+
+    def test_reprefill_keeps_last_completion_pending_for_decode(self):
+        Sequence.block_size = 3
+        scheduler = Scheduler(self.make_config(block_size=3))
+        seq = self.make_sequence([1])
+        scheduler.add(seq)
+
+        seqs, is_prefill = scheduler.schedule()
+        scheduler.postprocess(seqs, [10], is_prefill=is_prefill)
+        self.assertEqual((seq.kv_num_tokens, seq.num_tokens), (1, 2))
+
+        self.assertEqual(scheduler.running.popleft(), seq)
+        scheduler.preempt(seq)
+        seq.commit_observations.clear()
+
+        seqs, is_prefill = scheduler.schedule()
+        self.assertTrue(is_prefill)
+        self.assertEqual(seq.num_scheduled_tokens, 2)
+        scheduler.postprocess(seqs, [99], is_prefill=True)
+
+        self.assertEqual(seq.commit_observations, [(1, 2)])
+        self.assertEqual(seq.kv_num_tokens, seq.num_tokens - 1)
+        self.assertEqual(seq.num_cached_tokens, seq.num_tokens)
+        self.assertEqual(seq.last_token, 10)
+
+        seq.commit_observations.clear()
+        seqs, is_prefill = scheduler.schedule()
+        self.assertFalse(is_prefill)
+        scheduler.postprocess(seqs, [11], is_prefill=False)
+
+        self.assertEqual(seq.commit_observations, [(1, 2)])
+        self.assertEqual(seq.kv_num_tokens, 2)
+        self.assertEqual(seq.num_tokens, 3)
+        self.assertEqual(seq.last_token, 11)
+
+    def test_finished_deallocation_resets_physical_kv_state(self):
+        scheduler = Scheduler(self.make_config(max_num_batched_tokens=2, eos=99))
+        seq = self.make_sequence([1, 2], ignore_eos=False)
+        scheduler.add(seq)
+
+        seqs, is_prefill = scheduler.schedule()
+        scheduler.postprocess(seqs, [99], is_prefill=is_prefill)
+
+        self.assertEqual(seq.status, SequenceStatus.FINISHED)
+        self.assertEqual(seq.kv_num_tokens, 0)
+        self.assertEqual(seq.num_cached_tokens, 0)
+        self.assertEqual(seq.block_table, [])
+        self.assertNotIn(seq, scheduler.running)
+
+    def test_compression_configuration_disables_prefix_cache_allocation(self):
+        scheduler = Scheduler(self.make_config(prefix_cache_enabled=False))
+        seq = self.make_sequence([1, 2, 3])
+        scheduler.add(seq)
+
+        with patch.object(
+            scheduler.block_manager,
+            'allocate',
+            wraps=scheduler.block_manager.allocate,
+        ) as allocate:
+            scheduler.schedule()
+
+        self.assertFalse(scheduler.prefix_cache_enabled)
+        allocate.assert_called_once_with(seq, disable_prefix_cache=True)
+
+    def test_prefix_hit_recomputes_work_and_caps_full_hit_kv(self):
+        scheduler = Scheduler(self.make_config(prefix_cache_enabled=True))
+        seed = self.make_sequence([1, 2, 3, 4])
+        scheduler.add(seed)
+        seed_seqs, is_prefill = scheduler.schedule()
+        scheduler.postprocess(seed_seqs, [9], is_prefill=is_prefill)
+
+        hit = self.make_sequence([1, 2, 3, 4])
+        scheduler.add(hit)
+        hit_seqs, is_prefill = scheduler.schedule()
+
+        self.assertTrue(is_prefill)
+        self.assertEqual(hit_seqs, [hit])
+        self.assertEqual(hit.num_cached_tokens, 4)
+        self.assertEqual(hit.kv_num_tokens, 4)
+        self.assertEqual(hit.num_scheduled_tokens, 1)
+        self.assertEqual(hit.commit_observations, [(4, 4)])
+
+        scheduler.postprocess(hit_seqs, [10], is_prefill=True)
+
+        self.assertEqual(hit.commit_observations, [(4, 4)])
+        self.assertEqual(hit.kv_num_tokens, 4)
+        self.assertEqual(hit.num_tokens, 5)
+        self.assertEqual(hit.num_cached_tokens, 5)
+
+
+if __name__ == '__main__':
+    unittest.main()
