@@ -295,6 +295,31 @@ class ModelRunner:
                 layer.conv_states.index_fill_(0, indices, 0)
                 layer.recurrent_states.index_fill_(0, indices, 0)
 
+    def reset_prefill_state_slots(
+        self,
+        seqs: list[Sequence],
+    ) -> tuple[int, ...]:
+        reset_rows = [
+            seq for seq in seqs if seq.state_slot_needs_reset
+        ]
+        if not reset_rows:
+            return ()
+        if not self.config.is_hybrid:
+            raise RuntimeError(
+                'state-slot reset metadata is valid only for hybrid models'
+            )
+        slot_ids = tuple(seq.state_slot_id for seq in reset_rows)
+        if any(slot_id < 0 for slot_id in slot_ids):
+            raise RuntimeError(
+                'state-slot reset requires allocated non-negative slot IDs'
+            )
+        if len(set(slot_ids)) != len(slot_ids):
+            raise RuntimeError('state-slot reset IDs must be unique')
+        self.reset_gdn_state_slots(list(slot_ids))
+        for seq in reset_rows:
+            seq.state_slot_needs_reset = False
+        return slot_ids
+
     def _kv_slots_for_positions(self, seq: Sequence, start_pos: int, num_slots: int) -> list[int]:
         return [
             seq.block_table[pos // self.block_size] * self.block_size + pos % self.block_size
@@ -453,6 +478,7 @@ class ModelRunner:
         return positions
 
     def prepare_prefill(self, seqs: list[Sequence]):
+        self.reset_prefill_state_slots(seqs)
         input_ids = []
         positions = []
         cu_seqlens_q = [0]

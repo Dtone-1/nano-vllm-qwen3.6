@@ -100,8 +100,11 @@ def run_greedy(args, prompt):
 
 def ensure_block_capacity(llm, seq, context_len):
     block_manager = llm.scheduler.block_manager
-    sync_full_block_hashes(llm, seq, len(seq))
     needed_blocks = (context_len + seq.block_size - 1) // seq.block_size
+    additional_blocks = max(needed_blocks - len(seq.block_table), 0)
+    if additional_blocks > len(block_manager.free_block_ids):
+        raise RuntimeError('no free KV cache block for batch verify')
+    sync_full_block_hashes(llm, seq, len(seq))
     while len(seq.block_table) < needed_blocks:
         if not block_manager.free_block_ids:
             raise RuntimeError("no free KV cache block for batch verify")
@@ -114,6 +117,8 @@ def sync_full_block_hashes(llm, seq, context_len):
     if not seq.block_table:
         return
     block_manager = llm.scheduler.block_manager
+    if not block_manager.prefix_cache_enabled:
+        return
     full_blocks = min(context_len, len(seq)) // seq.block_size
     full_blocks = min(full_blocks, len(seq.block_table))
     prefix = -1
@@ -156,15 +161,34 @@ def finalize_manual_commit(llm, seq):
 
 
 def commit_tokens(llm, seq, token_ids):
-    ensure_block_capacity(llm, seq, len(seq) + len(token_ids))
+    remaining = max(seq.max_tokens - seq.num_completion_tokens, 0)
     committed = []
     for token_id in token_ids:
-        if llm.is_finished():
+        if len(committed) >= remaining:
             break
-        llm.scheduler.postprocess([seq], [token_id], False)
+        if not isinstance(token_id, int) or isinstance(token_id, bool):
+            raise TypeError('manual commit token IDs must be integers')
         committed.append(token_id)
+        if not seq.ignore_eos and token_id == llm.scheduler.eos:
+            break
+    if not committed:
+        return committed
+    committed = llm.scheduler.commit_precomputed_decode_tokens(
+        seq,
+        committed,
+    )
     finalize_manual_commit(llm, seq)
     return committed
+
+
+def restore_scheduler_with_capacity(
+    llm,
+    seq,
+    snapshot,
+    context_len,
+):
+    restore_scheduler(llm, seq, snapshot)
+    ensure_block_capacity(llm, seq, context_len)
 
 
 def trusted_verify_mode(args):
@@ -332,7 +356,12 @@ def run_speculative(args, tokenizer, prompt):
 
         if args.verify_mode == "chunk":
             chunk_verify = verify
-            restore_scheduler(llm, seq, scheduler_snapshot)
+            restore_scheduler_with_capacity(
+                llm,
+                seq,
+                scheduler_snapshot,
+                start_pos + verify_len,
+            )
             llm.model_runner.call("restore_decode_state", snapshot_name)
             call_started = perf_counter()
             verify = llm.model_runner.call(

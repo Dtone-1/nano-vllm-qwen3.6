@@ -15,6 +15,8 @@ and quantized checkpoint loading are all implemented in a small codebase.
 - Qwen3.6-27B-FP8 text-only inference on 4 x RTX 4090.
 - Tensor parallelism for attention, MLP, vocabulary embedding/head, and GatedDeltaNet.
 - CUDA Graph decode when `enforce_eager=False`.
+- Optional decode-time dynamic sparse KV-cache compression with periodic
+  top-k selection, GQA/MQA-aware SnapKV and paged block release.
 - Rank-local FP8 checkpoint loading: each TP rank slices its shard and dequantizes only
   the shard it owns.
 - Experimental Qwen3.6 MTP weight loading, single-step forward probe, and MTP-1
@@ -31,6 +33,14 @@ and quantized checkpoint loading are all implemented in a small codebase.
   startup. A pre-converted TP-sharded checkpoint would start faster.
 - MTP is currently a prototype for weight loading, one-step draft-token probing, and
   MTP-1 accept-rate measurement. It does not provide decode speedup yet.
+- KV compression is decode-only, disables prefix sharing, and is mutually
+  exclusive with MTP.
+- A preempted compressed request must re-prefill its complete logical history;
+  this can fail if that uncompressed history exceeds total raw KV capacity.
+- Split vision-token Chunked Prefill is unsupported. The multimodal smoke
+  entry requires the processed prompt to fit one prefill batch.
+- KV compression has CPU state/metadata coverage here, but no local real-model
+  CUDA/TP/performance result because the installed PyTorch build is CPU-only.
 - This is not a production serving stack. It is a research/learning implementation.
 
 ## Repository Layout
@@ -38,6 +48,7 @@ and quantized checkpoint loading are all implemented in a small codebase.
 ```text
 nanovllm/
   engine/          scheduler, model runner, block/state managers
+  kv_compression/  policy, events, metadata, SnapKV and paged compaction
   layers/          attention, linear layers, GatedDeltaNet, sampler
   models/          Qwen3 and Qwen3.5 model definitions
   utils/           checkpoint loader, FP8 dequant helpers, context utilities
@@ -50,6 +61,9 @@ test_mtp1_spec_decode.py
 test_mtp_spec_decode.py
 test_state_rollback.py
 bench_qwen35_fixed.py
+run_kv_compression_smoke.py
+bench_kv_compression.py
+docs/kv_compression_*.md
 ```
 
 ## Installation
@@ -220,6 +234,66 @@ outputs = llm.generate(["Hello, Nano-vLLM."], params)
 print(outputs[0]["text"])
 ```
 
+## Dynamic KV Cache Compression
+
+Compression is disabled by default. Enable it through the normal `LLM`
+constructor:
+
+```python
+from nanovllm import LLM, SamplingParams
+
+llm = LLM(
+    '/path/to/model',
+    tensor_parallel_size=1,
+    enforce_eager=False,
+    kv_compress_enabled=True,
+    kv_compress_period=16,
+    kv_compress_topk=4,
+    kv_compress_window_blocks=1,
+    kv_compress_keep_ratio=0.5,
+    kv_compress_smoothing_window=5,
+    kv_compress_sink_tokens=1,
+)
+params = SamplingParams(temperature=0.0, max_tokens=512)
+outputs = llm.generate(['Explain paged KV caching.'], params)
+```
+
+`kv_compress_period` is measured in decode scheduling steps.
+`kv_compress_topk` limits selected rows per eligible batch. The fixed window is
+`kv_compress_window_blocks * kvcache_block_size`; the keep count is the floor
+of that window times `kv_compress_keep_ratio`. The smoothing window must be
+positive and odd. `kv_compress_min_tokens=0` selects the safe default of sink
+tokens plus one full window.
+
+Compression-bearing batches run eagerly; a later ordinary decode may return
+to CUDA Graph replay. Prefix sharing is disabled, and enabling MTP at the same
+time raises a configuration error.
+
+Text smoke test:
+
+```bash
+python run_kv_compression_smoke.py \
+  --model ~/huggingface/Qwen3.5-9B --devices 0 --tp 1 \
+  --disable-vision --kv-compress --expect-compression \
+  --kv-compress-period 16 --kv-compress-window-blocks 1 \
+  --max-model-len 1024 --max-tokens 512
+```
+
+Paired disabled/enabled benchmark:
+
+```bash
+python bench_kv_compression.py \
+  --model ~/huggingface/Qwen3.5-9B --devices 0 --tp 1 \
+  --mode both --repeats 3 --max-model-len 1024 \
+  --max-output-tokens 512 --kv-compress-period 16 \
+  --kv-compress-window-blocks 1 \
+  --json-output artifacts/qwen35_kv_benchmark.json
+```
+
+See the [implementation report](docs/kv_compression_implementation_report.md),
+[test report](docs/kv_compression_test_report.md), and
+[known limitations](docs/kv_compression_known_limitations.md).
+
 ## Benchmarks
 
 Qwen3.5 single-prompt timing helper:
@@ -246,7 +320,9 @@ These are simple single-request smoke tests, not full serving benchmarks.
 Syntax check without model weights:
 
 ```bash
-python -m compileall nanovllm examples run_text_qwen35_v2.py run_text_qwen36_fp8.py test_mtp_forward.py test_mtp1_verify.py test_mtp1_spec_decode.py test_mtp_spec_decode.py test_state_rollback.py
+python -m unittest discover -s tests -v
+python -m compileall -q nanovllm tests examples bench_kv_compression.py run_kv_compression_smoke.py
+git diff --check
 ```
 
 Useful runtime checks:

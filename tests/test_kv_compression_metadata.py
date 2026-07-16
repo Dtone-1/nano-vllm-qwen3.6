@@ -118,6 +118,22 @@ class KVCompressionMetadataTests(unittest.TestCase):
             (4, 7, 3, 7),
         )
 
+    def test_reprefill_excludes_the_pending_completion_token(self):
+        seq = Sequence([10, 11, 12])
+        seq.append_token(13)
+        seq.num_scheduled_tokens = 3
+
+        span = build_prefill_span(seq)
+
+        self.assertEqual(
+            (span.start, span.end, span.query_length, span.key_length),
+            (0, 3, 3, 3),
+        )
+        self.assertEqual(seq[span.start:span.end], [10, 11, 12])
+        seq.num_scheduled_tokens = 4
+        with self.assertRaisesRegex(ValueError, 'materialization limit'):
+            build_prefill_span(seq)
+
     def test_decode_separates_logical_position_from_physical_slot(self):
         seq = make_compressed_decode_seq()
         metadata = build_decode_batch_metadata(

@@ -18,6 +18,7 @@ from nanovllm.kv_compression.metadata import (
     PrefillSequenceMetadata,
     build_decode_batch_metadata,
     build_prefill_span,
+    prefill_materialization_limit,
 )
 
 __all__ = [
@@ -31,6 +32,7 @@ __all__ = [
     'PrefillSequenceMetadata',
     'build_decode_batch_metadata',
     'build_prefill_span',
+    'prefill_materialization_limit',
     'is_periodic_compression_step',
     'mark_kv_layer_complete',
     'plan_frontier_request',

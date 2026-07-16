@@ -12,6 +12,9 @@ from nanovllm.kv_compression.policy import (
     is_periodic_compression_step,
     select_compression_requests,
 )
+from nanovllm.kv_compression.metadata import (
+    prefill_materialization_limit,
+)
 
 
 class StateSlotManager:
@@ -86,18 +89,27 @@ class Scheduler:
                 self.block_manager.allocate(seq, disable_prefix_cache=not self.prefix_cache_enabled)
                 prefix_kv_end = min(
                     seq.num_cached_tokens,
-                    seq.num_tokens - int(seq.num_completion_tokens > 0),
+                    prefill_materialization_limit(seq),
                 )
                 if prefix_kv_end > seq.kv_num_tokens:
                     seq.commit_kv_tokens(prefix_kv_end - seq.kv_num_tokens)
             # Prefix allocation may advance num_cached_tokens, so derive the
             # actual prefill work only after allocation.
-            num_tokens = max(seq.num_tokens - seq.num_cached_tokens, 1)
+            materialization_limit = prefill_materialization_limit(seq)
+            cached_physical_tokens = min(
+                seq.num_cached_tokens,
+                materialization_limit,
+            )
+            num_tokens = max(
+                materialization_limit - cached_physical_tokens,
+                1,
+            )
             if remaining < num_tokens and scheduled_seqs:    # only allow chunked prefill for the first seq
                 break
             # Allocate state slot if needed
             if self.state_slot_manager is not None and seq.state_slot_id == -1:
                 seq.state_slot_id = self.state_slot_manager.allocate()
+                seq.state_slot_needs_reset = True
             seq.num_scheduled_tokens = min(num_tokens, remaining)
             if seq.num_scheduled_tokens == num_tokens:
                 seq.status = SequenceStatus.RUNNING
@@ -192,6 +204,7 @@ class Scheduler:
         if self.state_slot_manager is not None and seq.state_slot_id != -1:
             self.state_slot_manager.deallocate(seq.state_slot_id)
             seq.state_slot_id = -1
+            seq.state_slot_needs_reset = False
         self.waiting.appendleft(seq)
 
     def _validate_compression_events(
@@ -336,6 +349,100 @@ class Scheduler:
                     )
         return validated
 
+    def commit_precomputed_decode_tokens(
+        self,
+        seq: Sequence,
+        token_ids: list[int] | tuple[int, ...],
+    ) -> list[int]:
+        '''Commit outputs whose decode KV entries were computed in a batch.
+
+        This is the explicit scheduler boundary used by the existing MTP
+        verify prototypes. It is intentionally unavailable with KV
+        compression because MTP and compression are mutually exclusive.
+        '''
+        if self.kv_compress_enabled:
+            raise RuntimeError(
+                'precomputed MTP commits are unavailable with KV compression'
+            )
+        if self.prefix_cache_enabled:
+            raise RuntimeError(
+                'precomputed MTP commits require prefix cache disabled'
+            )
+        if seq.status != SequenceStatus.RUNNING or seq not in self.running:
+            raise RuntimeError(
+                'precomputed decode commit requires a running sequence'
+            )
+        if seq.pending_compression is not None:
+            raise RuntimeError(
+                'precomputed decode commit cannot carry compression state'
+            )
+        if (
+            isinstance(seq.num_cached_tokens, bool)
+            or not isinstance(seq.num_cached_tokens, int)
+            or seq.num_cached_tokens != seq.num_tokens
+        ):
+            raise ValueError(
+                'precomputed decode commit requires a fully staged logical '
+                'timeline'
+            )
+        if not isinstance(token_ids, (list, tuple)) or not token_ids:
+            raise ValueError('precomputed token_ids must be a non-empty list')
+        committed = list(token_ids)
+        for token_id in committed:
+            if not isinstance(token_id, int) or isinstance(token_id, bool):
+                raise TypeError(
+                    'precomputed model output token IDs must be integers'
+                )
+        remaining = seq.max_tokens - seq.num_completion_tokens
+        if len(committed) > remaining:
+            raise ValueError(
+                'precomputed token batch exceeds remaining generation length'
+            )
+        if not seq.ignore_eos:
+            eos_indices = [
+                index
+                for index, token_id in enumerate(committed)
+                if token_id == self.eos
+            ]
+            if eos_indices and eos_indices != [len(committed) - 1]:
+                raise ValueError(
+                    'EOS must be the final precomputed token in the batch'
+                )
+
+        projected_kv_num_tokens = (
+            self.block_manager.prepare_precomputed_decode_commit(
+                seq,
+                len(committed),
+            )
+        )
+        for token_id in committed:
+            seq.append_token(token_id)
+        seq.commit_kv_tokens(len(committed))
+        seq.num_cached_tokens += len(committed)
+        seq.num_scheduled_tokens = 0
+
+        is_finished = (
+            (not seq.ignore_eos and committed[-1] == self.eos)
+            or seq.num_completion_tokens == seq.max_tokens
+        )
+        if is_finished:
+            seq.status = SequenceStatus.FINISHED
+            self.block_manager.deallocate(seq)
+            if (
+                self.state_slot_manager is not None
+                and seq.state_slot_id != -1
+            ):
+                self.state_slot_manager.deallocate(seq.state_slot_id)
+                seq.state_slot_id = -1
+                seq.state_slot_needs_reset = False
+            self.running.remove(seq)
+        else:
+            self.block_manager.hash_computed_blocks(
+                seq,
+                projected_kv_num_tokens,
+            )
+        return committed
+
     def postprocess(
         self,
         seqs: list[Sequence],
@@ -396,18 +503,30 @@ class Scheduler:
 
         if is_prefill:
             for seq, token_id in zip(seqs, token_ids):
-                start = min(seq.num_cached_tokens, seq.num_tokens - 1)
-                physical_limit = (
-                    seq.num_tokens - int(seq.num_completion_tokens > 0)
+                physical_limit = prefill_materialization_limit(seq)
+                start = min(
+                    seq.num_cached_tokens,
+                    physical_limit - 1,
                 )
-                physical_end = min(
-                    start + seq.num_scheduled_tokens,
-                    physical_limit,
-                )
+                physical_end = start + seq.num_scheduled_tokens
+                if physical_end > physical_limit:
+                    raise RuntimeError(
+                        'completed prefill span exceeds the physical '
+                        f'materialization limit: {physical_end} > '
+                        f'{physical_limit}'
+                    )
                 if physical_end > seq.kv_num_tokens:
                     seq.commit_kv_tokens(physical_end - seq.kv_num_tokens)
                 self.block_manager.hash_computed_blocks(seq, physical_end)
-                seq.num_cached_tokens = min(seq.num_cached_tokens + seq.num_scheduled_tokens, seq.num_tokens)
+                seq.num_cached_tokens = min(
+                    seq.num_cached_tokens + seq.num_scheduled_tokens,
+                    physical_limit,
+                )
+                if (
+                    seq.num_completion_tokens > 0
+                    and seq.num_cached_tokens == physical_limit
+                ):
+                    seq.num_cached_tokens = seq.num_tokens
                 if seq.num_cached_tokens < seq.num_tokens or seq.num_completion_tokens > 0:    # chunked prefill or re prefill after preemption
                     seq.num_scheduled_tokens = 0
                     continue
@@ -420,6 +539,7 @@ class Scheduler:
                     if self.state_slot_manager is not None and seq.state_slot_id != -1:
                         self.state_slot_manager.deallocate(seq.state_slot_id)
                         seq.state_slot_id = -1
+                        seq.state_slot_needs_reset = False
                     self.running.remove(seq)
             return
 
@@ -457,4 +577,5 @@ class Scheduler:
                 if self.state_slot_manager is not None and seq.state_slot_id != -1:
                     self.state_slot_manager.deallocate(seq.state_slot_id)
                     seq.state_slot_id = -1
+                    seq.state_slot_needs_reset = False
                 self.running.remove(seq)

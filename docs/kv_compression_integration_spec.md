@@ -1,6 +1,6 @@
 # KV Compression Integration Specification
 
-Status: design source of truth, initialized for milestone A.
+Status: implemented design source of truth; CPU regression verified.
 
 ## Repository baselines
 
@@ -55,6 +55,11 @@ On preemption, physical KV and GDN state are released and
 `kv_num_tokens/num_cached_tokens` reset. The full logical token history is
 retained and re-prefilled. A compressed cache is never treated as a complete
 uncompressed prefix for recomputation.
+
+Re-prefill materializes only through `num_tokens - 1` after generation has
+started; the last sampled token remains pending for decode. A newly allocated
+or reused GDN state slot carries a one-shot reset marker to every TP rank and
+is cleared before the first prefill chunk, not between later chunks.
 
 ## Compression policy
 
@@ -145,7 +150,7 @@ destination ranges safe and supports non-contiguous physical block IDs.
   batch. No dynamic compaction is expected to occur inside a previously
   captured graph.
 
-## Planned file changes
+## Implemented file map
 
 - `nanovllm/config.py`: options, validation, prefix/MTP compatibility.
 - `nanovllm/engine/sequence.py`: dual lengths and serialized transient state.
@@ -161,15 +166,16 @@ destination ranges safe and supports non-contiguous physical block IDs.
 - `tests/`: CPU unit and regression coverage plus CUDA skips.
 - `README.md`, benchmark entry point, implementation/test/final reports.
 
-## Known validation limits at baseline
+## Final validation status
 
-- The compatible Python 3.11 installation has no project runtime dependencies
-  or test runner installed.
+- The compatible Python 3.11 environment now runs the complete CPU suite:
+  168 tests pass and 3 CUDA-only tests skip explicitly.
 - The local machine exposes one RTX 5070 Ti Laptop GPU with 12 GB VRAM, but
-  PyTorch/CUDA, Triton, FlashAttention and `nvcc` are absent.
+  installed PyTorch is CPU-only; Triton/FlashAttention execution is absent.
 - Qwen3.5/Qwen3.6 model weights are absent.
 - The target README's Qwen3.6 validation requires four 24 GB GPUs while this
   implementation dequantizes FP8 weights into BF16.
 
-CPU tests will avoid model weights and GPU-only imports where possible. Every
-unexecuted hardware validation will have an exact command in the test report.
+Every unexecuted hardware validation has an exact command in the test report.
+Known operational limits, including uncompressed re-prefill capacity after a
+long compressed history, are recorded in the known-limitations report.

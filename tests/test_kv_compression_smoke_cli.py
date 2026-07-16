@@ -1,9 +1,11 @@
 import unittest
+from types import SimpleNamespace
 
 from run_kv_compression_smoke import (
     build_parser,
     engine_kwargs,
     request_input,
+    validate_request_geometry,
 )
 
 
@@ -56,6 +58,16 @@ class KVCompressionSmokeCLITests(unittest.TestCase):
                 {'type': 'text', 'text': 'Describe it.'},
             ],
         )
+
+    def test_multimodal_smoke_rejects_split_vision_prefill(self):
+        args = SimpleNamespace(image='image.png', max_batched_tokens=8)
+        seq = list(range(9))
+
+        with self.assertRaisesRegex(ValueError, 'split vision-token'):
+            validate_request_geometry(args, seq)
+
+        args.max_batched_tokens = 9
+        validate_request_geometry(args, seq)
 
 
 if __name__ == '__main__':

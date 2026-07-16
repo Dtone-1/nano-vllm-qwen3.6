@@ -82,6 +82,7 @@ class TestKVCompressionSequence(unittest.TestCase):
         seq.pending_compression = {'request_id': 19}
         seq.last_applied_compression_id = 17
         seq.compression_count = 3
+        seq.state_slot_needs_reset = True
 
         state = seq.__getstate__()
         restored = pickle.loads(pickle.dumps(seq))
@@ -95,6 +96,7 @@ class TestKVCompressionSequence(unittest.TestCase):
         )
         self.assertEqual(restored.last_applied_compression_id, 17)
         self.assertEqual(restored.compression_count, 3)
+        self.assertTrue(restored.state_slot_needs_reset)
 
     def test_compression_event_is_applied_exactly_once(self):
         seq = Sequence(list(range(8)))

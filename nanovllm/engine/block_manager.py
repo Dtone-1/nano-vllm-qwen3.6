@@ -77,6 +77,15 @@ class BlockManager:
             )
         return projected
 
+    def _cacheable_prefix_blocks(self, seq: Sequence) -> int:
+        materialization_tokens = (
+            seq.num_tokens - int(seq.num_completion_tokens > 0)
+        )
+        materialization_blocks = self._num_blocks_for_tokens(
+            materialization_tokens
+        )
+        return max(materialization_blocks - 1, 0)
+
     def _invalidate_block_hash(self, block_id: int):
         block = self.blocks[block_id]
         if self.hash_to_block_id.get(block.hash) == block_id:
@@ -93,7 +102,6 @@ class BlockManager:
             if block_id < 0
             or block_id >= len(self.blocks)
             or block_id not in self.used_block_ids
-            or block_id in self.free_block_ids
             or self.blocks[block_id].ref_count <= 0
         ]
         if invalid:
@@ -172,7 +180,7 @@ class BlockManager:
             return seq.num_blocks
         h = -1
         used_cache_hits = 0
-        for i in range(max(seq.num_blocks - 1, 0)):
+        for i in range(self._cacheable_prefix_blocks(seq)):
             token_ids = seq.block(i)
             h = self.compute_hash(token_ids, h)
             block_id = self.hash_to_block_id.get(h, -1)
@@ -206,9 +214,10 @@ class BlockManager:
             raise RuntimeError('insufficient free KV blocks for allocation')
         h = -1
         cache_miss = not use_prefix_cache
+        cacheable_prefix_blocks = self._cacheable_prefix_blocks(seq)
         for i in range(seq.num_blocks):
             token_ids = seq.block(i)
-            cacheable = use_prefix_cache and i < seq.num_blocks - 1
+            cacheable = use_prefix_cache and i < cacheable_prefix_blocks
             if cacheable:
                 h = self.compute_hash(token_ids, h)
                 block_id = self.hash_to_block_id.get(h, -1)
@@ -315,6 +324,78 @@ class BlockManager:
                 'decode block table length does not match the staged KV '
                 f'commit: {len(seq.block_table)} != {required_blocks}'
             )
+        return projected_kv_num_tokens
+
+    def prepare_precomputed_decode_commit(
+        self,
+        seq: Sequence,
+        num_tokens: int,
+    ) -> int:
+        '''Atomically prepare block geometry for precomputed decode KV.'''
+        self._validate_active_block_table(seq)
+        if isinstance(num_tokens, bool) or not isinstance(num_tokens, int):
+            raise TypeError('precomputed decode token count must be an integer')
+        if num_tokens <= 0:
+            raise ValueError(
+                'precomputed decode token count must be positive'
+            )
+        for name, value in (
+            ('kv_num_tokens', seq.kv_num_tokens),
+            ('num_tokens', seq.num_tokens),
+            ('num_scheduled_tokens', seq.num_scheduled_tokens),
+        ):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise TypeError(f'{name} must be an integer')
+        if seq.num_scheduled_tokens != 0:
+            raise ValueError(
+                'precomputed decode commit requires no scheduled model call'
+            )
+        if seq.kv_num_tokens + 1 != seq.num_tokens:
+            raise ValueError(
+                'precomputed decode commit requires exactly one logical '
+                'token without KV'
+            )
+        projected_kv_num_tokens = seq.kv_num_tokens + num_tokens
+        current_required_blocks = self._num_blocks_for_tokens(
+            seq.kv_num_tokens
+        )
+        if len(seq.block_table) < current_required_blocks:
+            raise RuntimeError(
+                'precomputed decode block table does not cover current KV'
+            )
+        required_blocks = self._num_blocks_for_tokens(
+            projected_kv_num_tokens
+        )
+        additional_blocks = max(
+            required_blocks - len(seq.block_table),
+            0,
+        )
+        if additional_blocks > len(self.free_block_ids):
+            raise RuntimeError(
+                'insufficient free KV blocks for precomputed decode batch'
+            )
+        released_block_ids = tuple(seq.block_table[required_blocks:])
+        nonexclusive = [
+            block_id
+            for block_id in released_block_ids
+            if self.blocks[block_id].ref_count != 1
+        ]
+        if nonexclusive:
+            raise RuntimeError(
+                'precomputed decode cannot trim non-exclusive blocks: '
+                f'{nonexclusive}'
+            )
+
+        for _ in range(additional_blocks):
+            block_id = self.free_block_ids[0]
+            self._allocate_block(block_id)
+            seq.block_table.append(block_id)
+        for block_id in reversed(released_block_ids):
+            self._invalidate_block_hash(block_id)
+            self.blocks[block_id].ref_count -= 1
+            self._deallocate_block(block_id)
+        if released_block_ids:
+            del seq.block_table[required_blocks:]
         return projected_kv_num_tokens
 
     def validate_release_unused_tail_blocks(

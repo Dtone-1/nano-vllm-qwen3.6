@@ -27,6 +27,7 @@ class Sequence:
         self.num_scheduled_tokens = 0
         self.block_table = []
         self.state_slot_id = -1       # GDN state slot (-1 = not allocated)
+        self.state_slot_needs_reset = False
         # Logical history and physical full-attention KV state have separate
         # lifetimes. A sampled token receives KV only after a successful call.
         self.kv_num_tokens = 0
@@ -216,6 +217,7 @@ class Sequence:
             'compression_count': self.compression_count,
             'block_table': self.block_table,
             'state_slot_id': self.state_slot_id,
+            'state_slot_needs_reset': self.state_slot_needs_reset,
             'last_state': last_state,
             'temperature': self.temperature,
         }
@@ -238,6 +240,9 @@ class Sequence:
             )
             self.block_table = state.get('block_table', [])
             self.state_slot_id = state.get('state_slot_id', -1)
+            self.state_slot_needs_reset = state.get(
+                'state_slot_needs_reset', False
+            )
             last_state = state.get('last_state', state.get('token_ids'))
             if last_state is None:
                 last_state = state.get('last_token')
@@ -274,6 +279,7 @@ class Sequence:
             self.pending_compression = None
             self.last_applied_compression_id = -1
             self.compression_count = 0
+            self.state_slot_needs_reset = False
         if isinstance(last_state, list):
             self.token_ids = last_state
             self.last_token = self.token_ids[-1]
@@ -289,6 +295,8 @@ class Sequence:
             raise ValueError(
                 'serialized physical KV length must be within logical length'
             )
+        if not isinstance(self.state_slot_needs_reset, bool):
+            raise TypeError('state_slot_needs_reset must be a boolean')
         # Attributes not serialized (only live on rank 0 / scheduler side)
         self.pixel_values = None
         self.image_grid_thw = None

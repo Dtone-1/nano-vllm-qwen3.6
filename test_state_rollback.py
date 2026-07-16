@@ -22,7 +22,7 @@ def parse_args():
 def snapshot_scheduler(llm, seq):
     block_manager = llm.scheduler.block_manager
     state_slot_manager = llm.scheduler.state_slot_manager
-    return {
+    snapshot = {
         "seq": {
             "status": seq.status,
             "token_ids": list(seq.token_ids),
@@ -52,6 +52,21 @@ def snapshot_scheduler(llm, seq):
             else None
         ),
     }
+    snapshot['seq'].update({
+        'kv_num_tokens': seq.kv_num_tokens,
+        'kv_uncompressed_start': seq.kv_uncompressed_start,
+        'pending_compression': seq.pending_compression,
+        'last_applied_compression_id': (
+            seq.last_applied_compression_id
+        ),
+        'compression_count': seq.compression_count,
+        'state_slot_needs_reset': seq.state_slot_needs_reset,
+    })
+    snapshot['decode_step'] = llm.scheduler.decode_step
+    snapshot['next_compression_request_id'] = (
+        llm.scheduler.next_compression_request_id
+    )
+    return snapshot
 
 
 def restore_scheduler(llm, seq, snapshot):
@@ -82,6 +97,21 @@ def restore_scheduler(llm, seq, snapshot):
 
     if llm.scheduler.state_slot_manager is not None:
         llm.scheduler.state_slot_manager.free_slots = deque(snapshot["free_state_slots"])
+
+
+    for name in (
+        'kv_num_tokens',
+        'kv_uncompressed_start',
+        'pending_compression',
+        'last_applied_compression_id',
+        'compression_count',
+        'state_slot_needs_reset',
+    ):
+        setattr(seq, name, seq_state[name])
+    llm.scheduler.decode_step = snapshot['decode_step']
+    llm.scheduler.next_compression_request_id = (
+        snapshot['next_compression_request_id']
+    )
 
 
 def decode_tokens(tokenizer, token_ids):

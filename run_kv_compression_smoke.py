@@ -74,6 +74,18 @@ def request_input(args):
     ]
 
 
+def validate_request_geometry(args, seq):
+    if (
+        args.image is not None
+        and len(seq) > args.max_batched_tokens
+    ):
+        raise ValueError(
+            'multimodal smoke requires the processed prompt to fit one '
+            'prefill batch; increase --max-batched-tokens to at least '
+            f'{len(seq)} because split vision-token prefill is unsupported'
+        )
+
+
 def run_smoke(args):
     if args.devices is not None:
         os.environ.setdefault('CUDA_VISIBLE_DEVICES', args.devices)
@@ -94,12 +106,18 @@ def run_smoke(args):
             ),
         )
         seq = llm.scheduler.waiting[-1]
+        validate_request_geometry(args, seq)
         started = perf_counter()
         first_token_seconds = None
         prefill_seconds = 0.0
         decode_seconds = 0.0
         prefill_tokens = 0
         decode_tokens = 0
+        block_size = llm.scheduler.block_manager.block_size
+        compression_discard_tokens = (
+            llm.model_runner.config.kv_compress_window_tokens
+            - llm.model_runner.config.kv_compress_keep_tokens
+        )
         peak_used_blocks = len(llm.scheduler.block_manager.used_block_ids)
         observed_kv_tokens = []
         observed_kv_blocks = []
@@ -109,7 +127,6 @@ def run_smoke(args):
         while not llm.is_finished():
             before_count = seq.compression_count
             before_kv_tokens = seq.kv_num_tokens
-            before_kv_blocks = len(seq.block_table)
             torch.cuda.synchronize()
             step_started = perf_counter()
             outputs, num_tokens = llm.step()
@@ -132,13 +149,30 @@ def run_smoke(args):
                 len(llm.scheduler.block_manager.used_block_ids),
             )
             if seq.compression_count > before_count:
+                source_kv_tokens = before_kv_tokens + 1
+                target_kv_tokens = (
+                    source_kv_tokens - compression_discard_tokens
+                )
+                source_kv_blocks = (
+                    source_kv_tokens + block_size - 1
+                ) // block_size
+                target_kv_blocks = (
+                    target_kv_tokens + block_size - 1
+                ) // block_size
                 compression_steps.append({
                     'compression_id': seq.last_applied_compression_id,
                     'step_seconds': elapsed,
-                    'kv_tokens_before': before_kv_tokens,
-                    'kv_tokens_after': seq.kv_num_tokens,
-                    'kv_blocks_before': before_kv_blocks,
-                    'kv_blocks_after': len(seq.block_table),
+                    'kv_tokens_before': source_kv_tokens,
+                    'kv_tokens_after': target_kv_tokens,
+                    'discarded_kv_tokens': (
+                        source_kv_tokens - target_kv_tokens
+                    ),
+                    'kv_blocks_before': source_kv_blocks,
+                    'kv_blocks_after': target_kv_blocks,
+                    'released_kv_blocks': (
+                        source_kv_blocks - target_kv_blocks
+                    ),
+                    'sequence_finished_after_step': seq.is_finished,
                 })
             if outputs:
                 final_token_ids = outputs[0][1]

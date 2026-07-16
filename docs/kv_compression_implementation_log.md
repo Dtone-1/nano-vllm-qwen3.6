@@ -538,3 +538,121 @@ git -C ..\nano-kvllm status --short --branch
 - No real Triton store, FlashAttention kernel, model weights, multimodal model
   forward, performance measurement or output-quality comparison is claimed.
   Exact executable commands are assigned to Milestones H and I.
+
+## Milestone H - 2026-07-16
+
+### Completed
+
+- Added executable architecture regressions for hybrid model-layer versus KV-
+  layer indices, Qwen3.5-family vision routing and logical MRoPE positions
+  after physical compression.
+- Added final disabled-path regressions for prefix behavior, graph selection,
+  TP serialization, MTP manual verification, rollback and state-slot reuse.
+- Corrected re-prefill so the pending completion token is excluded from
+  prefill and consumed exactly once by decode. The last materialized prefix
+  block remains private even when a pending token occupies a later block.
+- Added a serialized one-shot GDN state-slot reset. Every TP rank clears a
+  newly allocated/reused slot before the first prefill chunk; later chunks keep
+  accumulated state.
+- Replaced the MTP prototype's unscheduled repeated `postprocess()` calls with
+  an explicit precomputed-decode commit boundary. Token/capacity validation,
+  extra-block trimming and insufficient-capacity failure are atomic.
+- Restored chunk-verify capacity after rollback to a pre-expansion scheduler
+  snapshot, including cross-block verification ranges.
+- Removed disabled decode's linear membership scan over the free-block deque.
+- Hardened the multimodal smoke entry to reject unsupported split vision-token
+  prefill rather than reporting an unsafe run as validation.
+- Added the implementation report, test report, known-limitations report and
+  README configuration/command documentation.
+
+### Independent audit findings fixed
+
+- MTP precomputed token commits had lost the new scheduled/physical contract.
+- Rollback snapshots omitted physical/compression state.
+- Re-prefill processed the pending completion token twice, which would advance
+  GDN state twice.
+- Reused GDN slots retained stale recurrent/convolution state.
+- MTP capacity errors could partially mutate block geometry.
+- Chunk comparison restored block state without restoring verify capacity.
+- A fully cached re-prefill could rewrite the last shared prefix block.
+- Disabled block validation performed repeated linear scans of the free deque.
+- Finishing-step smoke metrics observed post-deallocation zero rather than the
+  event's compressed target.
+
+### Commands and real results
+
+```text
+D:\software\python3.11.9\python.exe -m unittest discover -s tests -v
+  PASS: 168 tests, 3 CUDA tests skipped because CUDA is unavailable
+
+D:\software\python3.11.9\python.exe -m compileall -q ...
+  PASS
+
+run_kv_compression_smoke.py --help
+test_mtp_spec_decode.py --help
+run_mtp_fast_decode.py --help
+test_state_rollback.py --help
+  PASS
+
+git diff --check
+  PASS: no whitespace errors; Windows line-ending advisories only
+```
+
+### Environment and unverified items
+
+- Installed PyTorch is `2.9.1+cpu`; real CUDA kernels, TP, graph replay and
+  model forward remain unexecuted.
+- Multimodal static routing is covered, but split vision-token prefill is an
+  explicit known limitation. The smoke command requires one-batch vision
+  prefill.
+- Exact model/GPU commands and acceptance criteria are in the test report.
+
+## Milestone I - 2026-07-16
+
+### Completed
+
+- Added `bench_kv_compression.py`, a CPU-safe lazy-import benchmark that runs
+  compression-disabled and enabled engines sequentially.
+- Fixed seed 0, greedy temperature 0, ignored EOS and `max_num_seqs=1` make
+  paired output comparison reproducible.
+- Added latency, TTFT, TPOT, throughput, prefill/decode timing, physical KV
+  token/block min/max/final values, peak used blocks, event/step counts and
+  synchronized compression-step time.
+- Added exact per-event source/target/discarded KV tokens, source/target/
+  released blocks and new frontier records.
+- Added pairwise exact-token, common-prefix, first-mismatch and metric-delta
+  output plus JSON persistence and repeat summaries.
+- Added parser, aggregation, transition, cleanup and output regression tests.
+- Performed a final independent code audit over logical/physical state,
+  non-contiguous block mapping, sharing, KV-layer completion, graph/TP event
+  routing, release order, GDN, MRoPE, MTP and disabled performance. No code
+  blocker remains.
+- Confirmed both read-only reference repositories remain clean.
+
+### Known final limitation
+
+If a compressed sequence's logical history grows beyond total raw KV-block
+capacity, preemption can make it impossible to reallocate and re-prefill the
+full uncompressed history. The implementation preserves logical history and
+reports capacity failure; it does not persist per-layer selections or compress
+during prefill. This is documented rather than hidden.
+
+### Commands and real results
+
+```text
+bench_kv_compression.py --help
+  PASS
+
+D:\software\python3.11.9\python.exe -m unittest discover -s tests -v
+  PASS: 168 tests, 3 CUDA tests skipped
+
+compileall and git diff --check
+  PASS
+
+git status on nano-vllm and nano-kvllm
+  PASS: both references clean
+```
+
+No benchmark number was generated because CUDA-capable PyTorch, model weights
+and suitable multi-GPU memory are absent. The executable command and expected
+JSON fields are in the test report.

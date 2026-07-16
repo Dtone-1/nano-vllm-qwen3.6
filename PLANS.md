@@ -74,18 +74,18 @@ Legend: `[x]` complete, `[>]` active, `[ ]` pending.
 
 ## Milestone H - regression, restrictions, and documentation
 
-- [>] Run all CPU unit/regression tests.
-- [ ] Verify disabled behavior, chunked prefill, hybrid metadata, vision/MRoPE
+- [x] Run all CPU unit/regression tests.
+- [x] Verify disabled behavior, chunked prefill, hybrid metadata, vision/MRoPE
   metadata, graph-path selection, prefix rejection, and MTP rejection.
-- [ ] Add executable CUDA/model regression commands with explicit skips.
-- [ ] Update README, design source, implementation log, test report and known
+- [x] Add executable CUDA/model regression commands with explicit skips.
+- [x] Update README, design source, implementation log, test report and known
   limits.
-- [ ] Commit:
+- [x] Commit:
   `test(kv-compress): add integration regression coverage and docs`.
 
 ## Milestone I - reproducible benchmark and final audit
 
-- [ ] Add disabled/enabled comparison benchmark with structured output.
+- [>] Add disabled/enabled comparison benchmark with structured output.
 - [ ] Report blocks/KV lengths, compression timing/events, TTFT, TPOT,
   throughput, latency and greedy quality comparison.
 - [ ] Run every locally executable check without inventing model results.
@@ -110,3 +110,17 @@ FAIL  model smoke test with a deliberately missing path
 
 The implementation will use `unittest` for new CPU coverage so pytest itself
 is not a required project dependency.
+
+## Final command matrix
+
+```text
+PASS  D:\software\python3.11.9\python.exe -m unittest discover -s tests -v
+      168 tests passed; 3 CUDA-only tests skipped explicitly
+PASS  D:\software\python3.11.9\python.exe -m compileall -q ...
+PASS  smoke, benchmark, MTP and rollback CLI --help checks
+PASS  git diff --check
+PASS  independent final invariant audit
+PASS  nano-vllm and nano-kvllm reference worktrees remain clean
+NOT RUN  GPU/model/TP/graph/multimodal/benchmark execution
+         reason: CPU-only PyTorch, absent weights, insufficient local GPU set
+```

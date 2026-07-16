@@ -17,6 +17,21 @@ def _require_int(name: str, value: object, *, minimum: int = 0) -> int:
     return value
 
 
+def prefill_materialization_limit(seq: Sequence) -> int:
+    '''Return the exclusive logical end that prefill may materialize.
+
+    After generation has started, the last logical token is the sampled token
+    awaiting its decode call. Re-prefill reconstructs KV/GDN state only up to
+    the token before it so the pending token is not processed twice.
+    '''
+    if not isinstance(seq, Sequence):
+        raise TypeError('seq must be a Sequence')
+    logical_num_tokens = len(seq)
+    _require_int('logical_num_tokens', logical_num_tokens, minimum=1)
+    limit = logical_num_tokens - int(seq.num_completion_tokens > 0)
+    return _require_int('prefill materialization limit', limit, minimum=1)
+
+
 @dataclass(frozen=True, slots=True)
 class PrefillSequenceMetadata:
     start: int
@@ -46,12 +61,13 @@ def build_prefill_span(seq: Sequence) -> PrefillSequenceMetadata:
     )
     if seq.num_cached_tokens > logical_num_tokens:
         raise ValueError('cached token count exceeds the logical sequence')
-    start = min(seq.num_cached_tokens, logical_num_tokens - 1)
+    materialization_limit = prefill_materialization_limit(seq)
+    start = min(seq.num_cached_tokens, materialization_limit - 1)
     end = start + seq.num_scheduled_tokens
-    if end > logical_num_tokens:
+    if end > materialization_limit:
         raise ValueError(
-            'scheduled prefill span exceeds the logical sequence: '
-            f'{end} > {logical_num_tokens}'
+            'scheduled prefill span exceeds the materialization limit: '
+            f'{end} > {materialization_limit}'
         )
     return PrefillSequenceMetadata(
         start=start,

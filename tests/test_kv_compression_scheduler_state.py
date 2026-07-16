@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence, SequenceStatus
+from nanovllm.kv_compression.metadata import build_prefill_span
 from nanovllm.sampling_params import SamplingParams
 
 
@@ -158,7 +159,7 @@ class SchedulerKVCompressionStateTests(unittest.TestCase):
 
         seqs, is_prefill = scheduler.schedule()
         self.assertTrue(is_prefill)
-        self.assertEqual(seq.num_scheduled_tokens, 2)
+        self.assertEqual(seq.num_scheduled_tokens, 1)
         scheduler.postprocess(seqs, [99], is_prefill=True)
 
         self.assertEqual(seq.commit_observations, [(1, 2)])
@@ -279,6 +280,42 @@ class SchedulerKVCompressionStateTests(unittest.TestCase):
         self.assertEqual(hit.kv_num_tokens, 4)
         self.assertEqual(hit.num_tokens, 5)
         self.assertEqual(hit.num_cached_tokens, 5)
+
+    def test_reprefill_keeps_last_materialized_prefix_block_private(self):
+        Sequence.block_size = 2
+        scheduler = Scheduler(self.make_config(
+            block_size=2,
+            prefix_cache_enabled=True,
+            num_kvcache_blocks=16,
+        ))
+        seed = self.make_sequence([1, 2, 3, 4])
+        scheduler.add(seed)
+        seed_seqs, is_prefill = scheduler.schedule()
+        scheduler.postprocess(seed_seqs, [10], is_prefill)
+
+        holder = self.make_sequence([1, 2, 3, 4])
+        scheduler.add(holder)
+        holder_seqs, is_prefill = scheduler.schedule()
+        scheduler.postprocess(holder_seqs, [20], is_prefill)
+
+        scheduler.running.remove(seed)
+        scheduler.preempt(seed)
+        reprefill_seqs, is_prefill = scheduler.schedule()
+        span = build_prefill_span(seed)
+
+        self.assertTrue(is_prefill)
+        self.assertEqual(reprefill_seqs, [seed])
+        self.assertEqual(seed.num_cached_tokens, 2)
+        self.assertEqual(seed.num_scheduled_tokens, 2)
+        self.assertEqual((span.start, span.end), (2, 4))
+        self.assertEqual(
+            scheduler.block_manager.blocks[seed.block_table[0]].ref_count,
+            2,
+        )
+        self.assertEqual(
+            scheduler.block_manager.blocks[seed.block_table[1]].ref_count,
+            1,
+        )
 
 
 if __name__ == '__main__':

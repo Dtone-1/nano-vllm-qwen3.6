@@ -8,9 +8,10 @@ os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")
 from test_state_rollback import restore_scheduler, snapshot_scheduler
 from test_mtp_spec_decode import (
     build_prompt,
+    commit_tokens,
     decode_text,
     ensure_block_capacity,
-    finalize_manual_commit,
+    restore_scheduler_with_capacity,
     trusted_verify_mode,
 )
 
@@ -58,18 +59,6 @@ def close_llm(llm):
         torch.cuda.empty_cache()
     except Exception:
         pass
-
-
-def commit_tokens(llm, seq, token_ids):
-    ensure_block_capacity(llm, seq, len(seq) + len(token_ids))
-    committed = []
-    for token_id in token_ids:
-        if llm.is_finished():
-            break
-        llm.scheduler.postprocess([seq], [token_id], False)
-        committed.append(token_id)
-    finalize_manual_commit(llm, seq)
-    return committed
 
 
 def run_greedy_decode(args, prompt):
@@ -189,7 +178,12 @@ def run_mtp_fast_decode(args, prompt):
 
         if args.verify_mode == "chunk":
             chunk_verify = verify
-            restore_scheduler(llm, seq, scheduler_snapshot)
+            restore_scheduler_with_capacity(
+                llm,
+                seq,
+                scheduler_snapshot,
+                start_pos + verify_len,
+            )
             llm.model_runner.call("restore_decode_state", snapshot_name)
             call_started = perf_counter()
             verify = llm.model_runner.call(
