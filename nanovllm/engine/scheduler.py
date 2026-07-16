@@ -29,7 +29,11 @@ class Scheduler:
         self.eos = config.eos
         self.is_hybrid = config.is_hybrid
         self.prefix_cache_enabled = config.prefix_cache_enabled
-        self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
+        self.block_manager = BlockManager(
+            config.num_kvcache_blocks,
+            config.kvcache_block_size,
+            prefix_cache_enabled=self.prefix_cache_enabled,
+        )
         self.state_slot_manager = StateSlotManager(config.max_state_slots) if config.max_state_slots > 0 else None
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
@@ -48,7 +52,13 @@ class Scheduler:
         while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.waiting[0]
             remaining = self.max_num_batched_tokens - num_batched_tokens
-            if remaining == 0 or (not seq.block_table and not self.block_manager.can_allocate(seq)):    # no budget
+            if remaining == 0 or (
+                not seq.block_table
+                and not self.block_manager.can_allocate(
+                    seq,
+                    disable_prefix_cache=not self.prefix_cache_enabled,
+                )
+            ):    # no budget
                 break
             # Check state slot availability for hybrid models
             if self.state_slot_manager is not None and seq.state_slot_id == -1:
@@ -93,14 +103,17 @@ class Scheduler:
                 seq.num_scheduled_tokens = 1
                 self.block_manager.may_append(seq)
                 scheduled_seqs.append(seq)
-        assert scheduled_seqs
+        if not scheduled_seqs:
+            raise RuntimeError(
+                'unable to schedule decode after preemption: the request '
+                'requires more KV blocks than are currently available'
+            )
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, False
 
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
         self.block_manager.deallocate(seq)
-        seq.reset_kv_state()
         # Free state slot on preemption (state will be recomputed on re-prefill)
         if self.state_slot_manager is not None and seq.state_slot_id != -1:
             self.state_slot_manager.deallocate(seq.state_slot_id)
@@ -120,19 +133,22 @@ class Scheduler:
                 )
                 if physical_end > seq.kv_num_tokens:
                     seq.commit_kv_tokens(physical_end - seq.kv_num_tokens)
+                self.block_manager.hash_computed_blocks(seq, physical_end)
                 seq.num_cached_tokens = min(seq.num_cached_tokens + seq.num_scheduled_tokens, seq.num_tokens)
                 if seq.num_cached_tokens < seq.num_tokens or seq.num_completion_tokens > 0:    # chunked prefill or re prefill after preemption
                     seq.num_scheduled_tokens = 0
                     continue
             else:
                 seq.commit_kv_tokens(1)
+                self.block_manager.hash_computed_blocks(
+                    seq, seq.kv_num_tokens
+                )
             seq.append_token(token_id)
             seq.num_cached_tokens += 1
             seq.num_scheduled_tokens = 0
             if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
                 seq.status = SequenceStatus.FINISHED
                 self.block_manager.deallocate(seq)
-                seq.reset_kv_state()
                 if self.state_slot_manager is not None and seq.state_slot_id != -1:
                     self.state_slot_manager.deallocate(seq.state_slot_id)
                     seq.state_slot_id = -1

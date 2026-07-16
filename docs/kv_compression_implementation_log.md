@@ -140,3 +140,58 @@ git diff --check
   multi-rank TP, multimodal inference or output-quality result is claimed for
   this milestone. Those validations still require the CUDA runtime and model
   weights described in the final test plan.
+
+## Milestone C - 2026-07-16
+
+### Completed
+
+- Reworked decode capacity checks and block allocation around the projected
+  physical append length instead of logical sequence length. Crossing a block
+  boundary after compression now allocates exactly the physical blocks needed
+  for the scheduled work or pending decode token.
+- Preserved the prefix-cache path while keeping the last allocated prefix block
+  request-private. Full-block hashes are published only after the corresponding
+  model computation succeeds, so an uncomputed append can never become a
+  reusable prefix.
+- Made prefix-disabled allocation create no hash entries. This is the path used
+  by compression, and its post-compute hashing hook is a no-op.
+- Added request-exclusive block validation and mutation-atomic capacity,
+  block-table, ownership and hash-consistency checks. Validation failures leave
+  the block table, free/used sets, reference counts and hash map unchanged.
+- Added event-time tail release by explicit block-table IDs, including
+  non-contiguous physical IDs, exact boundaries, same-block shrink and
+  zero-length results. No contiguous-ID arithmetic is used.
+- Invalidated hashes for every compaction source/destination block, including
+  retained blocks, because compacted physical contents no longer represent the
+  old logical prefix.
+- Added clear allocation and scheduler errors when projected physical append
+  capacity is unavailable, including the lone-request decode case.
+- Tightened the `Sequence` compression-source contract: the source length must
+  include every scheduled KV token, specifically the pending decode token.
+  Committed-only and off-by-one source lengths are rejected before mutation.
+- Added focused CPU regression coverage for physical append projection,
+  successful-compute hash publication, disabled-prefix behavior, exclusivity,
+  atomic failures, non-contiguous release, hash invalidation and boundary
+  cases.
+
+### Commands and real results
+
+```text
+D:\software\python3.11.9\python.exe -m unittest discover -s tests -v
+  PASS: 43/43 tests
+
+D:\software\python3.11.9\python.exe -m compileall -q ...
+  PASS: target Python sources and tests compile
+
+git diff --check
+  PASS: no whitespace errors
+```
+
+### Environment and unverified items
+
+- These results cover Milestone C CPU block-management, Sequence validation and
+  Scheduler regression tests only.
+- No GPU/model inference, CUDA Graph replay, FlashAttention, Triton,
+  multi-rank TP, multimodal inference or output-quality result is claimed for
+  this milestone. Those validations remain pending until the required CUDA
+  runtime and model weights are available.

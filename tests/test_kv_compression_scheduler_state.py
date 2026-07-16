@@ -34,6 +34,7 @@ class SchedulerKVCompressionStateTests(unittest.TestCase):
         prefix_cache_enabled=True,
         eos=-1,
         block_size=2,
+        num_kvcache_blocks=16,
     ):
         return SimpleNamespace(
             max_num_seqs=4,
@@ -42,7 +43,7 @@ class SchedulerKVCompressionStateTests(unittest.TestCase):
             is_hybrid=False,
             prefix_cache_enabled=prefix_cache_enabled,
             kv_compress_enabled=not prefix_cache_enabled,
-            num_kvcache_blocks=16,
+            num_kvcache_blocks=num_kvcache_blocks,
             kvcache_block_size=block_size,
             max_state_slots=0,
         )
@@ -155,6 +156,38 @@ class SchedulerKVCompressionStateTests(unittest.TestCase):
         self.assertEqual(seq.num_tokens, 3)
         self.assertEqual(seq.last_token, 11)
 
+    def test_reprefill_pending_token_crosses_exact_block_boundary_once(self):
+        Sequence.block_size = 3
+        scheduler = Scheduler(self.make_config(
+            block_size=3,
+            prefix_cache_enabled=False,
+            num_kvcache_blocks=4,
+        ))
+        seq = self.make_sequence([1, 2])
+        scheduler.add(seq)
+
+        seqs, is_prefill = scheduler.schedule()
+        scheduler.postprocess(seqs, [10], is_prefill=is_prefill)
+        self.assertEqual((seq.kv_num_tokens, seq.num_tokens), (2, 3))
+
+        self.assertEqual(scheduler.running.popleft(), seq)
+        scheduler.preempt(seq)
+        seqs, is_prefill = scheduler.schedule()
+        scheduler.postprocess(seqs, [99], is_prefill=is_prefill)
+        self.assertEqual(seq.kv_num_tokens, 2)
+        self.assertEqual(seq.num_cached_tokens, 3)
+        self.assertEqual(len(seq.block_table), 1)
+
+        seqs, is_prefill = scheduler.schedule()
+        self.assertFalse(is_prefill)
+        self.assertEqual(len(seq.block_table), 1)
+        scheduler.postprocess(seqs, [11], is_prefill=False)
+        self.assertEqual((seq.kv_num_tokens, seq.num_tokens), (3, 4))
+
+        seqs, is_prefill = scheduler.schedule()
+        self.assertFalse(is_prefill)
+        self.assertEqual(len(seq.block_table), 2)
+
     def test_finished_deallocation_resets_physical_kv_state(self):
         scheduler = Scheduler(self.make_config(max_num_batched_tokens=2, eos=99))
         seq = self.make_sequence([1, 2], ignore_eos=False)
@@ -168,6 +201,24 @@ class SchedulerKVCompressionStateTests(unittest.TestCase):
         self.assertEqual(seq.num_cached_tokens, 0)
         self.assertEqual(seq.block_table, [])
         self.assertNotIn(seq, scheduler.running)
+
+    def test_lone_decode_capacity_failure_reports_clear_error(self):
+        scheduler = Scheduler(self.make_config(
+            max_num_batched_tokens=2,
+            prefix_cache_enabled=False,
+            num_kvcache_blocks=1,
+        ))
+        seq = self.make_sequence([1, 2])
+        scheduler.add(seq)
+        seqs, is_prefill = scheduler.schedule()
+        scheduler.postprocess(seqs, [10], is_prefill=is_prefill)
+
+        with self.assertRaisesRegex(RuntimeError, 'unable to schedule decode'):
+            scheduler.schedule()
+
+        self.assertEqual(seq.status, SequenceStatus.WAITING)
+        self.assertEqual(seq.kv_num_tokens, 0)
+        self.assertEqual(seq.block_table, [])
 
     def test_compression_configuration_disables_prefix_cache_allocation(self):
         scheduler = Scheduler(self.make_config(prefix_cache_enabled=False))
@@ -184,7 +235,7 @@ class SchedulerKVCompressionStateTests(unittest.TestCase):
         self.assertFalse(scheduler.prefix_cache_enabled)
         allocate.assert_called_once_with(seq, disable_prefix_cache=True)
 
-    def test_prefix_hit_recomputes_work_and_caps_full_hit_kv(self):
+    def test_prefix_hit_recomputes_work_and_keeps_last_block_private(self):
         scheduler = Scheduler(self.make_config(prefix_cache_enabled=True))
         seed = self.make_sequence([1, 2, 3, 4])
         scheduler.add(seed)
@@ -197,14 +248,14 @@ class SchedulerKVCompressionStateTests(unittest.TestCase):
 
         self.assertTrue(is_prefill)
         self.assertEqual(hit_seqs, [hit])
-        self.assertEqual(hit.num_cached_tokens, 4)
-        self.assertEqual(hit.kv_num_tokens, 4)
-        self.assertEqual(hit.num_scheduled_tokens, 1)
-        self.assertEqual(hit.commit_observations, [(4, 4)])
+        self.assertEqual(hit.num_cached_tokens, 2)
+        self.assertEqual(hit.kv_num_tokens, 2)
+        self.assertEqual(hit.num_scheduled_tokens, 2)
+        self.assertEqual(hit.commit_observations, [(2, 4)])
 
         scheduler.postprocess(hit_seqs, [10], is_prefill=True)
 
-        self.assertEqual(hit.commit_observations, [(4, 4)])
+        self.assertEqual(hit.commit_observations, [(2, 4), (2, 4)])
         self.assertEqual(hit.kv_num_tokens, 4)
         self.assertEqual(hit.num_tokens, 5)
         self.assertEqual(hit.num_cached_tokens, 5)

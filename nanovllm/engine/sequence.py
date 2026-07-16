@@ -133,18 +133,24 @@ class Sequence:
         ):
             if not isinstance(value, int) or isinstance(value, bool):
                 raise TypeError(f'{name} must be an integer')
-        projected_kv_num_tokens = (
-            self.kv_num_tokens + self.num_scheduled_tokens
-        )
-        if source_kv_num_tokens not in (
-            self.kv_num_tokens,
-            projected_kv_num_tokens,
+        if (
+            not isinstance(self.num_scheduled_tokens, int)
+            or isinstance(self.num_scheduled_tokens, bool)
+            or self.num_scheduled_tokens < 0
         ):
+            raise TypeError(
+                'num_scheduled_tokens must be a non-negative integer'
+            )
+        expected_source_kv_num_tokens = self.kv_num_tokens + (
+            self.num_scheduled_tokens
+            if self.num_scheduled_tokens > 0
+            else 0
+        )
+        if source_kv_num_tokens != expected_source_kv_num_tokens:
             raise ValueError(
-                'compression source length must match the committed or '
-                'currently scheduled physical KV length: '
-                f'{source_kv_num_tokens} not in '
-                f'({self.kv_num_tokens}, {projected_kv_num_tokens})'
+                'compression source length must include every scheduled KV '
+                f'token: {source_kv_num_tokens} != '
+                f'{expected_source_kv_num_tokens}'
             )
         if source_kv_num_tokens > self.num_tokens:
             raise ValueError(

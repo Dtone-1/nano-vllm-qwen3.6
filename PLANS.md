@@ -26,16 +26,16 @@ Legend: `[x]` complete, `[>]` active, `[ ]` pending.
 
 ## Milestone C - physical KV block management
 
-- [>] Allocate decode blocks from projected physical KV length.
-- [ ] Add exclusivity validation and event-time tail release.
-- [ ] Preserve the original prefix-cache path while compression is disabled.
-- [ ] Cover block boundaries, same-block shrink, and non-contiguous IDs.
-- [ ] Commit:
+- [x] Allocate decode blocks from projected physical KV length.
+- [x] Add exclusivity validation and event-time tail release.
+- [x] Preserve the original prefix-cache path while compression is disabled.
+- [x] Cover block boundaries, same-block shrink, and non-contiguous IDs.
+- [x] Commit:
   `feat(kv-compress): make block management use physical kv length`.
 
 ## Milestone D - policy, SnapKV, slots, and events
 
-- [ ] Add immutable request/event dataclasses and exactly-once progress state.
+- [>] Add immutable request/event dataclasses and exactly-once progress state.
 - [ ] Add deterministic periodic/top-k pure policy.
 - [ ] Add GQA/MQA-aware SnapKV selection with required tokens.
 - [ ] Add block-table-based slot mapping and overlap-safe K/V compaction.

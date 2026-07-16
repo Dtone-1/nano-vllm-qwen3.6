@@ -121,9 +121,13 @@ class TestKVCompressionSequence(unittest.TestCase):
         seq.num_scheduled_tokens = 1
 
         with self.assertRaisesRegex(
-            ValueError, 'must match the committed or currently scheduled'
+            ValueError, 'include every scheduled KV token'
         ):
             seq.apply_kv_compression(1, 6, 5, 4)
+        with self.assertRaisesRegex(
+            ValueError, 'include every scheduled KV token'
+        ):
+            seq.apply_kv_compression(1, 7, 5, 4)
         with self.assertRaisesRegex(ValueError, 'strictly shorten'):
             seq.apply_kv_compression(1, 8, 8, 4)
         with self.assertRaisesRegex(ValueError, 'frontier'):
