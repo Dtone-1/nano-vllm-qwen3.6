@@ -109,14 +109,14 @@ class Sequence:
         self.kv_num_tokens = new_kv_num_tokens
         return self.kv_num_tokens
 
-    def apply_kv_compression(
+    def validate_kv_compression(
         self,
         request_id,
         source_kv_num_tokens: int,
         new_kv_num_tokens: int,
         kv_uncompressed_start: int,
     ):
-        '''Apply one completed request-level compression event exactly once.
+        '''Validate one request-level compression event without mutating state.
 
         The source may be the committed physical length or the projected
         length after the current scheduled call. The latter lets a decode
@@ -168,6 +168,24 @@ class Sequence:
                 f'context: {kv_uncompressed_start} not in '
                 f'[0, {new_kv_num_tokens}]'
             )
+        return True
+
+    def apply_kv_compression(
+        self,
+        request_id,
+        source_kv_num_tokens: int,
+        new_kv_num_tokens: int,
+        kv_uncompressed_start: int,
+    ):
+        '''Apply one previously completed request-level compression event.'''
+        should_apply = self.validate_kv_compression(
+            request_id=request_id,
+            source_kv_num_tokens=source_kv_num_tokens,
+            new_kv_num_tokens=new_kv_num_tokens,
+            kv_uncompressed_start=kv_uncompressed_start,
+        )
+        if not should_apply:
+            return False
 
         self.kv_num_tokens = new_kv_num_tokens
         self.kv_uncompressed_start = kv_uncompressed_start

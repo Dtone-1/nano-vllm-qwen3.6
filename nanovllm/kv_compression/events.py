@@ -136,6 +136,31 @@ class KVCompressionEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class ModelRunnerOutput:
+    token_ids: tuple[int, ...]
+    compression_events: tuple[KVCompressionEvent, ...] = ()
+
+    def __post_init__(self):
+        if not isinstance(self.token_ids, tuple):
+            raise TypeError('token_ids must be a tuple')
+        for token_id in self.token_ids:
+            _require_int('token ID', token_id)
+        if not isinstance(self.compression_events, tuple) or not all(
+            isinstance(event, KVCompressionEvent)
+            for event in self.compression_events
+        ):
+            raise TypeError(
+                'compression_events must be a tuple of KVCompressionEvent '
+                'values'
+            )
+        request_ids = [
+            event.request_id for event in self.compression_events
+        ]
+        if len(set(request_ids)) != len(request_ids):
+            raise ValueError('compression_events contain duplicate request IDs')
+
+
+@dataclass(frozen=True, slots=True)
 class KVCompressionProgress:
     request: KVCompressionRequest
     num_kv_layers: int

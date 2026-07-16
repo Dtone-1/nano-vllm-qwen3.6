@@ -2,6 +2,7 @@ from nanovllm.kv_compression.events import (
     KVCompressionEvent,
     KVCompressionProgress,
     KVCompressionRequest,
+    ModelRunnerOutput,
     mark_kv_layer_complete,
     take_completed_event,
 )
@@ -24,6 +25,7 @@ __all__ = [
     'KVCompressionEvent',
     'KVCompressionProgress',
     'KVCompressionRequest',
+    'ModelRunnerOutput',
     'DecodeBatchMetadata',
     'DecodeSequenceMetadata',
     'PrefillSequenceMetadata',

@@ -12,6 +12,10 @@ from nanovllm.kv_compression.metadata import (
     build_decode_batch_metadata,
     build_prefill_span,
 )
+from nanovllm.kv_compression.events import (
+    KVCompressionEvent,
+    ModelRunnerOutput,
+)
 from nanovllm.kv_compression.runtime import bind_kv_cache_layers
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
@@ -25,6 +29,64 @@ def _dtype_to_idx(dtype):
 
 def _idx_to_dtype(idx):
     return _IDX_MAP.get(idx, torch.float32)
+
+
+def should_run_eager(
+    *,
+    is_prefill: bool,
+    enforce_eager: bool,
+    batch_size: int,
+    has_kv_compression: bool,
+) -> bool:
+    if not isinstance(is_prefill, bool):
+        raise TypeError('is_prefill must be a boolean')
+    if not isinstance(enforce_eager, bool):
+        raise TypeError('enforce_eager must be a boolean')
+    if not isinstance(has_kv_compression, bool):
+        raise TypeError('has_kv_compression must be a boolean')
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int):
+        raise TypeError('batch_size must be an integer')
+    if batch_size <= 0:
+        raise ValueError('batch_size must be positive')
+    return (
+        is_prefill
+        or enforce_eager
+        or batch_size > 512
+        or has_kv_compression
+    )
+
+
+def completed_compression_events(context) -> tuple[KVCompressionEvent, ...]:
+    progress_values = context.kv_compression_progress
+    events = context.kv_compression_events
+    if not isinstance(events, tuple) or not all(
+        isinstance(event, KVCompressionEvent) for event in events
+    ):
+        raise TypeError('Context contains invalid compression events')
+    if not progress_values:
+        if events:
+            raise RuntimeError('compression events exist without requests')
+        return ()
+    incomplete = [
+        progress.request.request_id
+        for progress in progress_values
+        if not progress.is_complete or not progress.event_emitted
+    ]
+    if incomplete:
+        raise RuntimeError(
+            'model forward ended before every KV layer completed requests: '
+            f'{incomplete}'
+        )
+    expected_ids = tuple(
+        progress.request.request_id for progress in progress_values
+    )
+    event_ids = tuple(event.request_id for event in events)
+    if event_ids != expected_ids:
+        raise RuntimeError(
+            'compression event IDs do not match completed requests: '
+            f'{event_ids} != {expected_ids}'
+        )
+    return events
 
 
 def _create_model(hf_config, vision_config=None):
@@ -638,7 +700,13 @@ class ModelRunner:
     @torch.inference_mode()
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool,
                   pixel_values=None, image_grid_thw=None, image_token_mask=None):
-        if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
+        context = get_context()
+        if should_run_eager(
+            is_prefill=is_prefill,
+            enforce_eager=self.enforce_eager,
+            batch_size=input_ids.size(0),
+            has_kv_compression=context.has_kv_compression,
+        ):
             return self.model.compute_logits(
                 self.model(input_ids, positions,
                            pixel_values=pixel_values,
@@ -647,9 +715,9 @@ class ModelRunner:
             )
         else:
             bs = input_ids.size(0)
-            context = get_context()
             graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]
             graph_vars = self.graph_vars
+            graph_vars['block_tables'].fill_(-1)
             graph_vars["input_ids"][:bs] = input_ids
             graph_vars["positions"][:bs] = positions
             graph_vars["slot_mapping"].fill_(-1)
@@ -723,7 +791,11 @@ class ModelRunner:
 
         return pixel_values, image_grid_thw, image_token_mask, positions
 
-    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+    def run(
+        self,
+        seqs: list[Sequence],
+        is_prefill: bool,
+    ) -> list[int] | ModelRunnerOutput | None:
         if is_prefill:
             input_ids, positions, pixel_values, image_grid_thw, image_token_mask = self.prepare_prefill(seqs)
             # For TP>1, broadcast image data from rank 0 to all workers
@@ -741,8 +813,16 @@ class ModelRunner:
                                 image_grid_thw=image_grid_thw,
                                 image_token_mask=image_token_mask)
         token_ids = self.sample(logits, temperatures, greedy)
+        compression_events = completed_compression_events(get_context())
+        if self.config.kv_compress_enabled and self.rank == 0:
+            result = ModelRunnerOutput(
+                token_ids=tuple(token_ids),
+                compression_events=compression_events,
+            )
+        else:
+            result = token_ids
         reset_context()
-        return token_ids
+        return result
 
     @torch.inference_mode()
     def run_step_probe(

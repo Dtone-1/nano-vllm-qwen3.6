@@ -442,3 +442,99 @@ git diff --check
   scheduler application and block release remain Milestone G work.
 - No GPU/model, multi-rank TP, multimodal inference or output-quality result is
   claimed.
+
+## Milestone G - 2026-07-16
+
+### Completed
+
+- Integrated periodic scheduler selection with projected post-store KV
+  lengths, deterministic top-k ranking, request-exclusive block filtering and
+  monotonic request IDs. Selected immutable requests remain part of the
+  versioned Sequence wire state and therefore reach every TP worker unchanged.
+- Added request-driven eager routing. Any decode batch containing real
+  compression progress bypasses CUDA Graph replay, while the following
+  ordinary batch may use the captured graph again. Graph block-table buffers
+  are cleared before copying shorter post-compression tables so stale tail
+  columns cannot survive replay.
+- Added validated structured model output containing sampled token IDs and
+  immutable completion events. Rank 0 returns this structure only when
+  compression is enabled; TP workers retain their existing `None` return, and
+  compression-disabled rank 0 retains the original token-list return type.
+- Updated `LLMEngine.step()` to accept both the legacy list and structured
+  output. Compression-enabled prefill carries an empty event tuple, and decode
+  events are forwarded to Scheduler without changing existing throughput or
+  finished-output accounting.
+- Closed the scheduler transaction in two phases. It first validates the full
+  token batch, every pending request/event field, unique IDs/rows, stale IDs,
+  block ownership, exact source/target/frontier values, cross-row block
+  overlap and every ordinary decode commit. It builds immutable block-release
+  plans for every compressed row before any state is changed.
+- Enforced the apply order `Sequence physical update -> block release ->
+  sampled logical append`. A release plan is rejected unless
+  `kv_num_tokens` already equals its target. The earlier low-level convenience
+  path that could trim a block table while retaining the old physical length
+  was removed.
+- Made multi-row application atomic for all validated scheduler inputs.
+  Missing, duplicate, unexpected, stale or mismatched events, invalid ordinary
+  rows, shared/overlapping blocks and stale release plans fail before any
+  Sequence or BlockManager mutation.
+- Preserved lifecycle behavior around compression. EOS and `max_tokens`
+  completion release retained KV blocks and hybrid state slots; preemption
+  resets physical state, re-prefill reconstructs the logical history, and a
+  later request receives a newer compression ID.
+
+### Files added or changed
+
+```text
+nanovllm/engine/block_manager.py
+nanovllm/engine/llm_engine.py
+nanovllm/engine/model_runner.py
+nanovllm/engine/scheduler.py
+nanovllm/engine/sequence.py
+nanovllm/kv_compression/__init__.py
+nanovllm/kv_compression/events.py
+tests/test_kv_compression_block_manager.py
+tests/test_kv_compression_event_loop.py
+tests/test_kv_compression_llm_engine.py
+tests/test_kv_compression_model_runner.py
+tests/test_kv_compression_scheduler_state.py
+tests/test_kv_compression_sequence.py
+```
+
+### Commands and real results
+
+```text
+D:\software\python3.11.9\python.exe -m unittest discover -s tests -v
+  PASS: 139 tests, 3 CUDA tests skipped because CUDA is unavailable
+
+D:\software\python3.11.9\python.exe -m compileall -q nanovllm tests examples
+  PASS
+
+git diff --check
+  PASS: no whitespace errors
+
+git -C ..\nano-vllm status --short --branch
+git -C ..\nano-kvllm status --short --branch
+  PASS: both read-only reference repositories remain clean
+```
+
+### Independent review
+
+- Graph/TP review found no blocker in eager routing, later graph replay,
+  structured rank-0 return, TP-worker behavior or disabled compatibility.
+  Additional CPU tests were added for disabled list return, rank-1 `None`
+  return and structured prefill handoff.
+- Transaction review initially found two blockers: an unsafe direct release
+  wrapper and missing ordinary-row preflight in mixed batches. Both were fixed
+  and independently re-audited. Focused tests prove release ordering and that
+  an invalid ordinary row cannot partially commit an earlier compressed row.
+
+### Environment and unverified items
+
+- CPU tests exercise the complete request/event/block state machine, but the
+  real CUDA eager compression step followed by CUDA Graph replay has not run.
+- TP request serialization and worker return behavior are covered with CPU
+  harnesses; an actual multi-process NCCL compression run remains unexecuted.
+- No real Triton store, FlashAttention kernel, model weights, multimodal model
+  forward, performance measurement or output-quality comparison is claimed.
+  Exact executable commands are assigned to Milestones H and I.

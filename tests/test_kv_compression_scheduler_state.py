@@ -35,7 +35,21 @@ class SchedulerKVCompressionStateTests(unittest.TestCase):
         eos=-1,
         block_size=2,
         num_kvcache_blocks=16,
+        kv_compress_period=1024,
+        kv_compress_topk=20,
+        kv_compress_window_tokens=None,
+        kv_compress_keep_tokens=None,
+        kv_compress_sink_tokens=1,
+        kv_compress_min_tokens=None,
     ):
+        if kv_compress_window_tokens is None:
+            kv_compress_window_tokens = 4 * block_size
+        if kv_compress_keep_tokens is None:
+            kv_compress_keep_tokens = 2 * block_size
+        if kv_compress_min_tokens is None:
+            kv_compress_min_tokens = (
+                kv_compress_sink_tokens + kv_compress_window_tokens
+            )
         return SimpleNamespace(
             max_num_seqs=4,
             max_num_batched_tokens=max_num_batched_tokens,
@@ -43,6 +57,12 @@ class SchedulerKVCompressionStateTests(unittest.TestCase):
             is_hybrid=False,
             prefix_cache_enabled=prefix_cache_enabled,
             kv_compress_enabled=not prefix_cache_enabled,
+            kv_compress_period=kv_compress_period,
+            kv_compress_topk=kv_compress_topk,
+            kv_compress_window_tokens=kv_compress_window_tokens,
+            kv_compress_keep_tokens=kv_compress_keep_tokens,
+            kv_compress_sink_tokens=kv_compress_sink_tokens,
+            kv_compress_min_tokens=kv_compress_min_tokens,
             num_kvcache_blocks=num_kvcache_blocks,
             kvcache_block_size=block_size,
             max_state_slots=0,

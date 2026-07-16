@@ -1,8 +1,28 @@
 from collections import deque
+from dataclasses import dataclass
 import xxhash
 import numpy as np
 
 from nanovllm.engine.sequence import Sequence
+
+
+@dataclass(frozen=True, slots=True)
+class BlockReleasePlan:
+    '''Immutable proof that a compressed KV tail can be released safely.'''
+
+    manager_identity: int
+    sequence_identity: int
+    sequence_id: int
+    source_kv_num_tokens: int
+    new_kv_num_tokens: int
+    original_kv_num_tokens: int
+    num_scheduled_tokens: int
+    logical_num_tokens: int
+    block_table: tuple[int, ...]
+    keep_block_ids: tuple[int, ...]
+    released_block_ids: tuple[int, ...]
+    block_states: tuple[tuple[int, int, int, tuple[int, ...]], ...]
+    active_hash_to_block_id: frozenset[tuple[int, int]]
 
 
 class Block:
@@ -263,14 +283,48 @@ class BlockManager:
             self._allocate_block(block_id)
             block_table.append(block_id)
 
-    def release_unused_tail_blocks(
+    def validate_decode_commit(self, seq: Sequence) -> int:
+        '''Validate one staged decode KV commit without mutating state.'''
+        self._validate_active_block_table(seq)
+        for name, value in (
+            ('kv_num_tokens', seq.kv_num_tokens),
+            ('num_tokens', seq.num_tokens),
+            ('num_scheduled_tokens', seq.num_scheduled_tokens),
+        ):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise TypeError(f'{name} must be an integer')
+        if seq.kv_num_tokens < 0 or seq.num_tokens < 0:
+            raise ValueError('decode token lengths must be non-negative')
+        if seq.num_scheduled_tokens != 1:
+            raise ValueError(
+                'decode commit requires exactly one scheduled token'
+            )
+        projected_kv_num_tokens = (
+            seq.kv_num_tokens + seq.num_scheduled_tokens
+        )
+        if projected_kv_num_tokens > seq.num_tokens:
+            raise ValueError(
+                'decode commit would exceed the logical token length: '
+                f'{projected_kv_num_tokens} > {seq.num_tokens}'
+            )
+        required_blocks = self._num_blocks_for_tokens(
+            projected_kv_num_tokens
+        )
+        if len(seq.block_table) != required_blocks:
+            raise RuntimeError(
+                'decode block table length does not match the staged KV '
+                f'commit: {len(seq.block_table)} != {required_blocks}'
+            )
+        return projected_kv_num_tokens
+
+    def validate_release_unused_tail_blocks(
         self,
         seq: Sequence,
         *,
         source_kv_num_tokens: int,
         new_kv_num_tokens: int,
-    ) -> list[int]:
-        '''Release only blocks outside a completed compressed KV context.'''
+    ) -> BlockReleasePlan:
+        '''Build a non-mutating plan for releasing a compressed KV tail.'''
         if self.prefix_cache_enabled:
             raise RuntimeError(
                 'KV compression block release requires prefix cache disabled'
@@ -289,6 +343,18 @@ class BlockManager:
             raise TypeError(
                 'num_scheduled_tokens must be a non-negative integer'
             )
+        if (
+            not isinstance(seq.kv_num_tokens, int)
+            or isinstance(seq.kv_num_tokens, bool)
+            or seq.kv_num_tokens < 0
+        ):
+            raise TypeError('kv_num_tokens must be a non-negative integer')
+        if (
+            not isinstance(seq.num_tokens, int)
+            or isinstance(seq.num_tokens, bool)
+            or seq.num_tokens < 0
+        ):
+            raise TypeError('num_tokens must be a non-negative integer')
 
         expected_source_kv_num_tokens = seq.kv_num_tokens + (
             seq.num_scheduled_tokens
@@ -300,6 +366,11 @@ class BlockManager:
                 'compression source length must include every scheduled KV '
                 f'token: {source_kv_num_tokens} != '
                 f'{expected_source_kv_num_tokens}'
+            )
+        if source_kv_num_tokens > seq.num_tokens:
+            raise ValueError(
+                'compression source length cannot exceed the logical token '
+                f'length: {source_kv_num_tokens} > {seq.num_tokens}'
             )
         if not 0 <= new_kv_num_tokens < source_kv_num_tokens:
             raise ValueError(
@@ -313,15 +384,28 @@ class BlockManager:
                 'block table length does not match compression source: '
                 f'{len(seq.block_table)} != {source_blocks}'
             )
+        invalid_types = [
+            block_id
+            for block_id in seq.block_table
+            if not isinstance(block_id, int) or isinstance(block_id, bool)
+        ]
+        if invalid_types:
+            raise TypeError(
+                'compression block table IDs must be integers: '
+                f'{invalid_types}'
+            )
         if len(set(seq.block_table)) != len(seq.block_table):
             raise RuntimeError('compression block table contains duplicate IDs')
+        free_block_ids = tuple(self.free_block_ids)
+        free_block_id_set = set(free_block_ids)
         invalid_block_ids = [
             block_id
             for block_id in seq.block_table
             if block_id < 0
             or block_id >= len(self.blocks)
             or block_id not in self.used_block_ids
-            or block_id in self.free_block_ids
+            or block_id in free_block_id_set
+            or self.blocks[block_id].ref_count <= 0
         ]
         if invalid_block_ids:
             raise RuntimeError(
@@ -340,21 +424,214 @@ class BlockManager:
                 'compression block hashes have inconsistent mappings: '
                 f'{hash_conflicts}'
             )
+        active_block_ids = set(seq.block_table)
+        reverse_hash_conflicts = [
+            block_id
+            for block_hash, block_id in self.hash_to_block_id.items()
+            if block_id in active_block_ids
+            and (
+                block_hash == -1
+                or self.blocks[block_id].hash != block_hash
+            )
+        ]
+        if reverse_hash_conflicts:
+            raise RuntimeError(
+                'compression hash mappings disagree with active blocks: '
+                f'{reverse_hash_conflicts}'
+            )
         keep_blocks = self._num_blocks_for_tokens(new_kv_num_tokens)
         if keep_blocks > source_blocks:
             raise RuntimeError('compressed KV length requires more source blocks')
 
         self.assert_blocks_exclusive(seq)
-        released_block_ids = list(seq.block_table[keep_blocks:])
+        block_table = tuple(seq.block_table)
+        keep_block_ids = block_table[:keep_blocks]
+        released_block_ids = block_table[keep_blocks:]
+        block_states = tuple(
+            (
+                block_id,
+                self.blocks[block_id].ref_count,
+                self.blocks[block_id].hash,
+                tuple(self.blocks[block_id].token_ids),
+            )
+            for block_id in block_table
+        )
+        return BlockReleasePlan(
+            manager_identity=id(self),
+            sequence_identity=id(seq),
+            sequence_id=seq.seq_id,
+            source_kv_num_tokens=source_kv_num_tokens,
+            new_kv_num_tokens=new_kv_num_tokens,
+            original_kv_num_tokens=seq.kv_num_tokens,
+            num_scheduled_tokens=seq.num_scheduled_tokens,
+            logical_num_tokens=seq.num_tokens,
+            block_table=block_table,
+            keep_block_ids=keep_block_ids,
+            released_block_ids=released_block_ids,
+            block_states=block_states,
+            active_hash_to_block_id=frozenset(
+                (block_hash, block_id)
+                for block_hash, block_id in self.hash_to_block_id.items()
+                if block_id in active_block_ids
+            ),
+        )
+
+    def apply_release_plan(
+        self,
+        seq: Sequence,
+        plan: BlockReleasePlan,
+    ) -> list[int]:
+        '''Apply a validated release plan without permitting stale state.'''
+        if not isinstance(plan, BlockReleasePlan):
+            raise TypeError('plan must be a BlockReleasePlan')
+        if plan.manager_identity != id(self):
+            raise RuntimeError('block release plan belongs to another manager')
+        if (
+            plan.sequence_identity != id(seq)
+            or plan.sequence_id != seq.seq_id
+        ):
+            raise RuntimeError('block release plan belongs to another sequence')
+        if self.prefix_cache_enabled:
+            raise RuntimeError(
+                'KV compression block release requires prefix cache disabled'
+            )
+        for name, value in (
+            ('seq.num_tokens', seq.num_tokens),
+            ('seq.kv_num_tokens', seq.kv_num_tokens),
+            ('seq.num_scheduled_tokens', seq.num_scheduled_tokens),
+        ):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise RuntimeError(
+                    f'block release plan is stale: {name} is invalid'
+                )
+        if (
+            seq.num_tokens < 0
+            or seq.kv_num_tokens < 0
+            or seq.num_scheduled_tokens < 0
+            or seq.kv_num_tokens > seq.num_tokens
+        ):
+            raise RuntimeError(
+                'block release plan is stale: sequence source state is invalid'
+            )
+        if seq.num_tokens != plan.logical_num_tokens:
+            raise RuntimeError(
+                'block release plan is stale: logical token length changed'
+            )
+        if seq.num_scheduled_tokens != plan.num_scheduled_tokens:
+            raise RuntimeError(
+                'block release plan is stale: scheduled token count changed'
+            )
+        if tuple(seq.block_table) != plan.block_table:
+            raise RuntimeError(
+                'block release plan is stale: block table changed'
+            )
+        for name, value in (
+            ('source_kv_num_tokens', plan.source_kv_num_tokens),
+            ('new_kv_num_tokens', plan.new_kv_num_tokens),
+            ('original_kv_num_tokens', plan.original_kv_num_tokens),
+            ('num_scheduled_tokens', plan.num_scheduled_tokens),
+            ('logical_num_tokens', plan.logical_num_tokens),
+        ):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise RuntimeError(
+                    f'block release plan has invalid {name}'
+                )
+        if plan.original_kv_num_tokens < 0 or plan.num_scheduled_tokens < 0:
+            raise RuntimeError('block release plan has a negative source state')
+        if (
+            plan.original_kv_num_tokens + plan.num_scheduled_tokens
+            != plan.source_kv_num_tokens
+        ):
+            raise RuntimeError('block release plan has an invalid source state')
+        if plan.source_kv_num_tokens > plan.logical_num_tokens:
+            raise RuntimeError('block release plan source exceeds logical state')
+        if not 0 <= plan.new_kv_num_tokens < plan.source_kv_num_tokens:
+            raise RuntimeError('block release plan does not strictly shrink KV')
+        if (
+            len(plan.block_table)
+            != self._num_blocks_for_tokens(plan.source_kv_num_tokens)
+        ):
+            raise RuntimeError('block release plan has an invalid table length')
+        if len(set(plan.block_table)) != len(plan.block_table):
+            raise RuntimeError('block release plan contains duplicate block IDs')
+        if seq.kv_num_tokens != plan.new_kv_num_tokens:
+            raise RuntimeError(
+                'sequence physical KV length must be updated before '
+                'applying a block release plan'
+            )
+
+        keep_blocks = self._num_blocks_for_tokens(plan.new_kv_num_tokens)
+        if (
+            plan.keep_block_ids != plan.block_table[:keep_blocks]
+            or plan.released_block_ids != plan.block_table[keep_blocks:]
+        ):
+            raise RuntimeError('block release plan has an invalid partition')
+        invalid_block_ids = [
+            block_id
+            for block_id in plan.block_table
+            if not isinstance(block_id, int)
+            or isinstance(block_id, bool)
+            or block_id < 0
+            or block_id >= len(self.blocks)
+        ]
+        if invalid_block_ids:
+            raise RuntimeError(
+                'block release plan is stale: active block IDs changed'
+            )
+        free_block_id_set = set(self.free_block_ids)
+        ownership_conflicts = [
+            block_id
+            for block_id in plan.block_table
+            if block_id not in self.used_block_ids
+            or block_id in free_block_id_set
+            or self.blocks[block_id].ref_count != 1
+        ]
+        if ownership_conflicts:
+            raise RuntimeError(
+                'block release plan is stale: active block ownership changed'
+            )
+        active_block_ids = set(plan.block_table)
+        current_active_hash_to_block_id = frozenset(
+            (block_hash, block_id)
+            for block_hash, block_id in self.hash_to_block_id.items()
+            if block_id in active_block_ids
+        )
+        invalid_active_hash_mappings = [
+            block_id
+            for block_hash, block_id in current_active_hash_to_block_id
+            if block_hash == -1
+            or self.blocks[block_id].hash != block_hash
+        ]
+        if invalid_active_hash_mappings:
+            raise RuntimeError(
+                'block release plan is stale: active hash mappings are invalid'
+            )
+        if current_active_hash_to_block_id != plan.active_hash_to_block_id:
+            raise RuntimeError(
+                'block release plan is stale: active hash mappings changed'
+            )
+        current_block_states = tuple(
+            (
+                block_id,
+                self.blocks[block_id].ref_count,
+                self.blocks[block_id].hash,
+                tuple(self.blocks[block_id].token_ids),
+            )
+            for block_id in plan.block_table
+        )
+        if current_block_states != plan.block_states:
+            raise RuntimeError(
+                'block release plan is stale: active block state changed'
+            )
 
         # Compaction rewrites physical contents in every retained destination
         # block, so no old logical prefix hash remains valid.
-        for block_id in seq.block_table:
+        for block_id in plan.block_table:
             self._invalidate_block_hash(block_id)
 
-        for block_id in reversed(released_block_ids):
+        for block_id in reversed(plan.released_block_ids):
             block = self.blocks[block_id]
             block.ref_count -= 1
             self._deallocate_block(block_id)
-        del seq.block_table[keep_blocks:]
-        return released_block_ids
+        del seq.block_table[len(plan.keep_block_ids):]
+        return list(plan.released_block_ids)

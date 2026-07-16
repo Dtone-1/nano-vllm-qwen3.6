@@ -10,6 +10,7 @@ from nanovllm.sampling_params import SamplingParams
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.model_runner import ModelRunner
+from nanovllm.kv_compression.events import ModelRunnerOutput
 from nanovllm.utils.image_processing import process_messages
 
 
@@ -72,7 +73,18 @@ class LLMEngine:
         seqs, is_prefill = self.scheduler.schedule()
         num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
         token_ids = self.model_runner.call("run", seqs, is_prefill)
-        self.scheduler.postprocess(seqs, token_ids, is_prefill)
+        runner_output = token_ids
+        if isinstance(runner_output, ModelRunnerOutput):
+            token_ids = list(runner_output.token_ids)
+            compression_events = runner_output.compression_events
+        else:
+            compression_events = ()
+        self.scheduler.postprocess(
+            seqs,
+            token_ids,
+            is_prefill,
+            compression_events=compression_events,
+        )
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, num_tokens
 

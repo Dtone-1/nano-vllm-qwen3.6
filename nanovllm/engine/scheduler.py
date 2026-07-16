@@ -3,6 +3,15 @@ from collections import deque
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.engine.block_manager import BlockManager
+from nanovllm.kv_compression.events import (
+    KVCompressionEvent,
+    KVCompressionRequest,
+)
+from nanovllm.kv_compression.policy import (
+    KVCompressionCandidate,
+    is_periodic_compression_step,
+    select_compression_requests,
+)
 
 
 class StateSlotManager:
@@ -29,6 +38,15 @@ class Scheduler:
         self.eos = config.eos
         self.is_hybrid = config.is_hybrid
         self.prefix_cache_enabled = config.prefix_cache_enabled
+        self.kv_compress_enabled = config.kv_compress_enabled
+        self.kv_compress_period = config.kv_compress_period
+        self.kv_compress_topk = config.kv_compress_topk
+        self.kv_compress_window_tokens = config.kv_compress_window_tokens
+        self.kv_compress_keep_tokens = config.kv_compress_keep_tokens
+        self.kv_compress_sink_tokens = config.kv_compress_sink_tokens
+        self.kv_compress_min_tokens = config.kv_compress_min_tokens
+        self.decode_step = 0
+        self.next_compression_request_id = 0
         self.block_manager = BlockManager(
             config.num_kvcache_blocks,
             config.kvcache_block_size,
@@ -108,8 +126,64 @@ class Scheduler:
                 'unable to schedule decode after preemption: the request '
                 'requires more KV blocks than are currently available'
             )
+        self._schedule_kv_compression(scheduled_seqs)
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, False
+
+    def _schedule_kv_compression(self, seqs: list[Sequence]):
+        if not self.kv_compress_enabled:
+            return
+        self.decode_step += 1
+        if not is_periodic_compression_step(
+            self.decode_step,
+            self.kv_compress_period,
+        ):
+            return
+
+        candidates = []
+        for batch_index, seq in enumerate(seqs):
+            pending = seq.pending_compression
+            if pending is not None and not isinstance(
+                pending, KVCompressionRequest
+            ):
+                raise TypeError(
+                    'pending_compression must be a KVCompressionRequest'
+                )
+            candidates.append(
+                KVCompressionCandidate(
+                    seq_id=seq.seq_id,
+                    batch_index=batch_index,
+                    source_kv_num_tokens=(
+                        seq.kv_num_tokens + seq.num_scheduled_tokens
+                    ),
+                    kv_uncompressed_start=seq.kv_uncompressed_start,
+                    blocks_exclusive=(
+                        self.block_manager.are_blocks_exclusive(seq)
+                    ),
+                    pending_request_id=(
+                        pending.request_id if pending is not None else None
+                    ),
+                )
+            )
+        requests, next_request_id = select_compression_requests(
+            candidates,
+            decode_step=self.decode_step,
+            period=self.kv_compress_period,
+            topk=self.kv_compress_topk,
+            first_request_id=self.next_compression_request_id,
+            window_tokens=self.kv_compress_window_tokens,
+            keep_tokens=self.kv_compress_keep_tokens,
+            sink_tokens=self.kv_compress_sink_tokens,
+            min_tokens=self.kv_compress_min_tokens,
+        )
+        for request in requests:
+            seq = seqs[request.batch_index]
+            if seq.pending_compression is not None:
+                raise RuntimeError(
+                    'compression policy selected an already-pending request'
+                )
+            seq.pending_compression = request
+        self.next_compression_request_id = next_request_id
 
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
@@ -120,9 +194,208 @@ class Scheduler:
             seq.state_slot_id = -1
         self.waiting.appendleft(seq)
 
-    def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
-        for seq, token_id in zip(seqs, token_ids):
-            if is_prefill:
+    def _validate_compression_events(
+        self,
+        seqs: list[Sequence],
+        compression_events: tuple[KVCompressionEvent, ...],
+    ):
+        if not isinstance(compression_events, tuple):
+            raise TypeError('compression_events must be a tuple')
+        if not all(
+            isinstance(event, KVCompressionEvent)
+            for event in compression_events
+        ):
+            raise TypeError(
+                'compression_events must contain KVCompressionEvent values'
+            )
+        if compression_events and not self.kv_compress_enabled:
+            raise RuntimeError(
+                'compression events are invalid when KV compression is disabled'
+            )
+        if (
+            not self.kv_compress_enabled
+            and any(seq.pending_compression is not None for seq in seqs)
+        ):
+            raise RuntimeError(
+                'pending compression requests are invalid when KV '
+                'compression is disabled'
+            )
+
+        event_by_batch_index = {}
+        event_request_ids = set()
+        event_seq_ids = set()
+        for event in compression_events:
+            if event.request_id in event_request_ids:
+                raise ValueError(
+                    'compression events contain duplicate request IDs'
+                )
+            if event.batch_index in event_by_batch_index:
+                raise ValueError(
+                    'compression events contain duplicate batch indices'
+                )
+            if event.seq_id in event_seq_ids:
+                raise ValueError(
+                    'compression events contain duplicate sequence IDs'
+                )
+            if event.batch_index >= len(seqs):
+                raise ValueError(
+                    'compression event batch index is outside the decode batch'
+                )
+            seq = seqs[event.batch_index]
+            if event.seq_id != seq.seq_id:
+                raise ValueError(
+                    'compression event sequence ID does not match its batch row'
+                )
+            event_request_ids.add(event.request_id)
+            event_seq_ids.add(event.seq_id)
+            event_by_batch_index[event.batch_index] = event
+
+        validated = {}
+        pending_request_ids = set()
+        for batch_index, seq in enumerate(seqs):
+            pending = seq.pending_compression
+            event = event_by_batch_index.get(batch_index)
+            if pending is None:
+                if event is not None:
+                    raise RuntimeError(
+                        'compression event has no pending scheduler request'
+                    )
+                continue
+            if not isinstance(pending, KVCompressionRequest):
+                raise TypeError(
+                    'pending_compression must be a KVCompressionRequest'
+                )
+            if pending.request_id in pending_request_ids:
+                raise ValueError(
+                    'pending compression requests contain duplicate IDs'
+                )
+            pending_request_ids.add(pending.request_id)
+            if pending.seq_id != seq.seq_id:
+                raise ValueError(
+                    'pending compression request sequence ID mismatch'
+                )
+            if pending.batch_index != batch_index:
+                raise ValueError(
+                    'pending compression request batch index mismatch'
+                )
+            if event is None:
+                raise RuntimeError(
+                    'pending compression request has no completion event'
+                )
+            request_state = (
+                pending.request_id,
+                pending.seq_id,
+                pending.batch_index,
+                pending.source_kv_num_tokens,
+                pending.new_kv_num_tokens,
+                pending.new_kv_uncompressed_start,
+            )
+            event_state = (
+                event.request_id,
+                event.seq_id,
+                event.batch_index,
+                event.source_kv_num_tokens,
+                event.new_kv_num_tokens,
+                event.kv_uncompressed_start,
+            )
+            if event_state != request_state:
+                raise ValueError(
+                    'compression event does not match its pending request: '
+                    f'{event_state} != {request_state}'
+                )
+            if not seq.validate_kv_compression(
+                request_id=event.request_id,
+                source_kv_num_tokens=event.source_kv_num_tokens,
+                new_kv_num_tokens=event.new_kv_num_tokens,
+                kv_uncompressed_start=event.kv_uncompressed_start,
+            ):
+                raise RuntimeError(
+                    'compression event is stale or was already applied'
+                )
+            plan = self.block_manager.validate_release_unused_tail_blocks(
+                seq,
+                source_kv_num_tokens=event.source_kv_num_tokens,
+                new_kv_num_tokens=event.new_kv_num_tokens,
+            )
+            validated[batch_index] = (event, plan)
+
+        if len(validated) != len(compression_events):
+            raise RuntimeError(
+                'compression events and pending requests are inconsistent'
+            )
+        for batch_index, (_, plan) in validated.items():
+            plan_block_ids = set(plan.block_table)
+            for other_index, other_seq in enumerate(seqs):
+                if other_index == batch_index:
+                    continue
+                overlap = plan_block_ids.intersection(other_seq.block_table)
+                if overlap:
+                    raise RuntimeError(
+                        'compressed KV block ownership overlaps another '
+                        f'batch row: {sorted(overlap)}'
+                    )
+        return validated
+
+    def postprocess(
+        self,
+        seqs: list[Sequence],
+        token_ids: list[int],
+        is_prefill: bool,
+        compression_events: tuple[KVCompressionEvent, ...] = (),
+    ):
+        if not isinstance(is_prefill, bool):
+            raise TypeError('is_prefill must be a boolean')
+        if not isinstance(compression_events, tuple):
+            raise TypeError('compression_events must be a tuple')
+        if not all(
+            isinstance(event, KVCompressionEvent)
+            for event in compression_events
+        ):
+            raise TypeError(
+                'compression_events must contain KVCompressionEvent values'
+            )
+        if len(seqs) != len(token_ids):
+            raise ValueError(
+                'model output token count must match the scheduled batch'
+            )
+        if len({id(seq) for seq in seqs}) != len(seqs):
+            raise ValueError('postprocess batch contains duplicate sequences')
+        if len({seq.seq_id for seq in seqs}) != len(seqs):
+            raise ValueError(
+                'postprocess batch contains duplicate sequence IDs'
+            )
+        for token_id in token_ids:
+            if not isinstance(token_id, int) or isinstance(token_id, bool):
+                raise TypeError('model output token IDs must be integers')
+        if is_prefill:
+            if compression_events:
+                raise RuntimeError(
+                    'KV compression events are invalid during prefill'
+                )
+            if any(seq.pending_compression is not None for seq in seqs):
+                raise RuntimeError(
+                    'pending KV compression requests are invalid during prefill'
+                )
+        else:
+            for seq in seqs:
+                if (
+                    not isinstance(seq.num_scheduled_tokens, int)
+                    or isinstance(seq.num_scheduled_tokens, bool)
+                    or seq.num_scheduled_tokens != 1
+                ):
+                    raise ValueError(
+                        'decode postprocess requires exactly one scheduled token'
+                    )
+            validated_compressions = self._validate_compression_events(
+                seqs,
+                compression_events,
+            )
+            for batch_index, seq in enumerate(seqs):
+                if batch_index not in validated_compressions:
+                    self.block_manager.validate_decode_commit(seq)
+
+        if is_prefill:
+            for seq, token_id in zip(seqs, token_ids):
                 start = min(seq.num_cached_tokens, seq.num_tokens - 1)
                 physical_limit = (
                     seq.num_tokens - int(seq.num_completion_tokens > 0)
@@ -138,11 +411,43 @@ class Scheduler:
                 if seq.num_cached_tokens < seq.num_tokens or seq.num_completion_tokens > 0:    # chunked prefill or re prefill after preemption
                     seq.num_scheduled_tokens = 0
                     continue
-            else:
+                seq.append_token(token_id)
+                seq.num_cached_tokens += 1
+                seq.num_scheduled_tokens = 0
+                if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
+                    seq.status = SequenceStatus.FINISHED
+                    self.block_manager.deallocate(seq)
+                    if self.state_slot_manager is not None and seq.state_slot_id != -1:
+                        self.state_slot_manager.deallocate(seq.state_slot_id)
+                        seq.state_slot_id = -1
+                    self.running.remove(seq)
+            return
+
+        for batch_index, seq in enumerate(seqs):
+            compression = validated_compressions.get(batch_index)
+            if compression is None:
                 seq.commit_kv_tokens(1)
                 self.block_manager.hash_computed_blocks(
                     seq, seq.kv_num_tokens
                 )
+                continue
+            event, release_plan = compression
+            applied = seq.apply_kv_compression(
+                request_id=event.request_id,
+                source_kv_num_tokens=event.source_kv_num_tokens,
+                new_kv_num_tokens=event.new_kv_num_tokens,
+                kv_uncompressed_start=event.kv_uncompressed_start,
+            )
+            if not applied:
+                raise RuntimeError(
+                    'validated compression event was not applied'
+                )
+            self.block_manager.apply_release_plan(
+                seq,
+                release_plan,
+            )
+
+        for seq, token_id in zip(seqs, token_ids):
             seq.append_token(token_id)
             seq.num_cached_tokens += 1
             seq.num_scheduled_tokens = 0

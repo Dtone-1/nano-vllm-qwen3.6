@@ -63,18 +63,18 @@ Legend: `[x]` complete, `[>]` active, `[ ]` pending.
 
 ## Milestone G - scheduler/model/engine event loop
 
-- [>] Schedule periodic eligible requests and propagate them to workers.
-- [ ] Force eager for compression batches and restore graph eligibility.
-- [ ] Return and apply events once on the control rank.
-- [ ] Update physical state, then release tail blocks, then append logical
+- [x] Schedule periodic eligible requests and propagate them to workers.
+- [x] Force eager for compression batches and restore graph eligibility.
+- [x] Return and apply events once on the control rank.
+- [x] Update physical state, then release tail blocks, then append logical
   sampled tokens.
-- [ ] Cover duplicate, stale, failed, and multi-request event cases.
-- [ ] Commit:
+- [x] Cover duplicate, stale, failed, and multi-request event cases.
+- [x] Commit:
   `feat(kv-compress): close compression event loop and release blocks`.
 
 ## Milestone H - regression, restrictions, and documentation
 
-- [ ] Run all CPU unit/regression tests.
+- [>] Run all CPU unit/regression tests.
 - [ ] Verify disabled behavior, chunked prefill, hybrid metadata, vision/MRoPE
   metadata, graph-path selection, prefix rejection, and MTP rejection.
 - [ ] Add executable CUDA/model regression commands with explicit skips.

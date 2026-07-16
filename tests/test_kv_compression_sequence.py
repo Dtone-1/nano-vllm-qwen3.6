@@ -115,6 +115,50 @@ class TestKVCompressionSequence(unittest.TestCase):
         self.assertEqual(seq.last_applied_compression_id, 23)
         self.assertEqual(seq.compression_count, 1)
 
+    def test_compression_validation_is_non_mutating(self):
+        seq = Sequence(list(range(8)))
+        seq.commit_kv_tokens(7)
+        seq.num_scheduled_tokens = 1
+        seq.pending_compression = {'request_id': 31}
+        before = (
+            list(seq.token_ids),
+            seq.num_tokens,
+            seq.kv_num_tokens,
+            seq.kv_uncompressed_start,
+            seq.pending_compression,
+            seq.last_applied_compression_id,
+            seq.compression_count,
+        )
+
+        self.assertTrue(seq.validate_kv_compression(31, 8, 5, 4))
+        self.assertEqual(
+            (
+                list(seq.token_ids),
+                seq.num_tokens,
+                seq.kv_num_tokens,
+                seq.kv_uncompressed_start,
+                seq.pending_compression,
+                seq.last_applied_compression_id,
+                seq.compression_count,
+            ),
+            before,
+        )
+
+        with self.assertRaisesRegex(ValueError, 'frontier'):
+            seq.validate_kv_compression(31, 8, 5, 6)
+        self.assertEqual(
+            (
+                list(seq.token_ids),
+                seq.num_tokens,
+                seq.kv_num_tokens,
+                seq.kv_uncompressed_start,
+                seq.pending_compression,
+                seq.last_applied_compression_id,
+                seq.compression_count,
+            ),
+            before,
+        )
+
     def test_compression_requires_matching_source_and_strict_shrink(self):
         seq = Sequence(list(range(8)))
         seq.commit_kv_tokens(7)

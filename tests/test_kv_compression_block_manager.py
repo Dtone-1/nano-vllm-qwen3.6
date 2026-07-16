@@ -1,6 +1,7 @@
+from dataclasses import FrozenInstanceError
 import unittest
 
-from nanovllm.engine.block_manager import BlockManager
+from nanovllm.engine.block_manager import BlockManager, BlockReleasePlan
 from nanovllm.engine.sequence import Sequence
 
 
@@ -23,6 +24,49 @@ class BlockManagerKVCompressionTests(unittest.TestCase):
                 block.update(block_hash, [block_id] * manager.block_size)
                 manager.hash_to_block_id[block_hash] = block_id
 
+    @staticmethod
+    def snapshot(manager, seq):
+        return (
+            tuple(seq.block_table),
+            seq.kv_num_tokens,
+            seq.kv_uncompressed_start,
+            seq.pending_compression,
+            frozenset(manager.used_block_ids),
+            tuple(manager.free_block_ids),
+            frozenset(manager.hash_to_block_id.items()),
+            tuple(
+                (
+                    block.ref_count,
+                    block.hash,
+                    tuple(block.token_ids),
+                )
+                for block in manager.blocks
+            ),
+        )
+
+    def apply_compression(
+        self,
+        manager,
+        seq,
+        *,
+        source_kv_num_tokens,
+        new_kv_num_tokens,
+        request_id=0,
+        kv_uncompressed_start=0,
+    ):
+        plan = manager.validate_release_unused_tail_blocks(
+            seq,
+            source_kv_num_tokens=source_kv_num_tokens,
+            new_kv_num_tokens=new_kv_num_tokens,
+        )
+        self.assertTrue(seq.apply_kv_compression(
+            request_id=request_id,
+            source_kv_num_tokens=source_kv_num_tokens,
+            new_kv_num_tokens=new_kv_num_tokens,
+            kv_uncompressed_start=kv_uncompressed_start,
+        ))
+        return manager.apply_release_plan(seq, plan)
+
     def test_block_manager_releases_only_unused_tail_blocks(self):
         manager = BlockManager(50, 4, prefix_cache_enabled=False)
         seq = Sequence(list(range(20)))
@@ -36,7 +80,8 @@ class BlockManagerKVCompressionTests(unittest.TestCase):
         )
         logical_tokens = list(seq.token_ids)
 
-        released = manager.release_unused_tail_blocks(
+        released = self.apply_compression(
+            manager,
             seq,
             source_kv_num_tokens=20,
             new_kv_num_tokens=7,
@@ -46,7 +91,7 @@ class BlockManagerKVCompressionTests(unittest.TestCase):
         self.assertEqual(seq.block_table, [7, 23])
         self.assertEqual(seq.num_tokens, 20)
         self.assertEqual(seq.token_ids, logical_tokens)
-        self.assertEqual(seq.kv_num_tokens, 20)
+        self.assertEqual(seq.kv_num_tokens, 7)
         self.assertEqual(seq.num_cached_tokens, 20)
         self.assertEqual(manager.used_block_ids, {7, 23})
         for block_id in released:
@@ -57,6 +102,172 @@ class BlockManagerKVCompressionTests(unittest.TestCase):
             self.assertEqual(manager.blocks[block_id].hash, -1)
             self.assertEqual(manager.blocks[block_id].token_ids, [])
         self.assertEqual(manager.hash_to_block_id, {})
+
+    def test_release_validation_plan_is_frozen_slotted_and_non_mutating(self):
+        manager = BlockManager(12, 4, prefix_cache_enabled=False)
+        seq = Sequence(list(range(12)))
+        seq.commit_kv_tokens(12)
+        self.assign_blocks(manager, seq, [7, 3, 10], with_hashes=True)
+        before = self.snapshot(manager, seq)
+
+        plan = manager.validate_release_unused_tail_blocks(
+            seq,
+            source_kv_num_tokens=12,
+            new_kv_num_tokens=5,
+        )
+
+        self.assertIsInstance(plan, BlockReleasePlan)
+        self.assertEqual(plan.keep_block_ids, (7, 3))
+        self.assertEqual(plan.released_block_ids, (10,))
+        self.assertFalse(hasattr(plan, '__dict__'))
+        with self.assertRaises(FrozenInstanceError):
+            plan.new_kv_num_tokens = 4
+        self.assertEqual(self.snapshot(manager, seq), before)
+
+    def test_release_plan_applies_after_sequence_physical_state_updates(self):
+        manager = BlockManager(10, 4, prefix_cache_enabled=False)
+        seq = Sequence(list(range(8)))
+        seq.commit_kv_tokens(7)
+        seq.num_scheduled_tokens = 1
+        seq.pending_compression = {'request_id': 41}
+        self.assign_blocks(manager, seq, [7, 2], with_hashes=True)
+        plan = manager.validate_release_unused_tail_blocks(
+            seq,
+            source_kv_num_tokens=8,
+            new_kv_num_tokens=3,
+        )
+
+        self.assertTrue(seq.apply_kv_compression(41, 8, 3, 2))
+        released = manager.apply_release_plan(seq, plan)
+
+        self.assertEqual(released, [2])
+        self.assertEqual(seq.kv_num_tokens, 3)
+        self.assertEqual(seq.block_table, [7])
+        self.assertEqual(manager.used_block_ids, {7})
+        self.assertEqual(manager.blocks[7].hash, -1)
+        self.assertEqual(manager.blocks[2].ref_count, 0)
+
+    def test_release_plan_requires_sequence_physical_state_update(self):
+        manager = BlockManager(10, 4, prefix_cache_enabled=False)
+        seq = Sequence(list(range(8)))
+        seq.commit_kv_tokens(7)
+        seq.num_scheduled_tokens = 1
+        self.assign_blocks(manager, seq, [7, 2], with_hashes=True)
+        plan = manager.validate_release_unused_tail_blocks(
+            seq,
+            source_kv_num_tokens=8,
+            new_kv_num_tokens=3,
+        )
+        before = self.snapshot(manager, seq)
+
+        with self.assertRaisesRegex(RuntimeError, 'must be updated'):
+            manager.apply_release_plan(seq, plan)
+
+        self.assertEqual(self.snapshot(manager, seq), before)
+
+    def test_decode_commit_validation_is_pure_and_checks_staged_length(self):
+        manager = BlockManager(10, 4, prefix_cache_enabled=False)
+        seq = Sequence(list(range(8)))
+        seq.commit_kv_tokens(7)
+        seq.num_scheduled_tokens = 1
+        self.assign_blocks(manager, seq, [7, 2])
+        before = self.snapshot(manager, seq)
+
+        self.assertEqual(manager.validate_decode_commit(seq), 8)
+        self.assertEqual(self.snapshot(manager, seq), before)
+
+        seq.kv_num_tokens = seq.num_tokens
+        invalid_before = self.snapshot(manager, seq)
+        with self.assertRaisesRegex(ValueError, 'exceed'):
+            manager.validate_decode_commit(seq)
+        self.assertEqual(self.snapshot(manager, seq), invalid_before)
+
+    def test_independent_validated_plans_can_apply_in_sequence(self):
+        manager = BlockManager(12, 4, prefix_cache_enabled=False)
+        first = Sequence(list(range(8)))
+        second = Sequence(list(range(8)))
+        first.commit_kv_tokens(7)
+        second.commit_kv_tokens(7)
+        first.num_scheduled_tokens = 1
+        second.num_scheduled_tokens = 1
+        self.assign_blocks(manager, first, [7, 2], with_hashes=True)
+        self.assign_blocks(manager, second, [9, 4], with_hashes=True)
+        first_plan = manager.validate_release_unused_tail_blocks(
+            first,
+            source_kv_num_tokens=8,
+            new_kv_num_tokens=3,
+        )
+        second_plan = manager.validate_release_unused_tail_blocks(
+            second,
+            source_kv_num_tokens=8,
+            new_kv_num_tokens=3,
+        )
+
+        first.apply_kv_compression(51, 8, 3, 2)
+        self.assertEqual(manager.apply_release_plan(first, first_plan), [2])
+        second.apply_kv_compression(52, 8, 3, 2)
+        self.assertEqual(manager.apply_release_plan(second, second_plan), [4])
+
+        self.assertEqual(first.block_table, [7])
+        self.assertEqual(second.block_table, [9])
+        self.assertEqual(manager.used_block_ids, {7, 9})
+
+    def test_table_changed_release_plan_is_rejected_without_partial_mutation(self):
+        manager = BlockManager(10, 4, prefix_cache_enabled=False)
+        seq = Sequence(list(range(8)))
+        seq.commit_kv_tokens(8)
+        self.assign_blocks(manager, seq, [7, 2], with_hashes=True)
+        plan = manager.validate_release_unused_tail_blocks(
+            seq,
+            source_kv_num_tokens=8,
+            new_kv_num_tokens=3,
+        )
+        seq.apply_kv_compression(61, 8, 3, 2)
+        seq.block_table.reverse()
+        before_apply = self.snapshot(manager, seq)
+
+        with self.assertRaisesRegex(RuntimeError, 'block table changed'):
+            manager.apply_release_plan(seq, plan)
+
+        self.assertEqual(self.snapshot(manager, seq), before_apply)
+
+    def test_stale_release_plan_is_rejected_without_partial_mutation(self):
+        manager = BlockManager(10, 4, prefix_cache_enabled=False)
+        seq = Sequence(list(range(8)))
+        seq.commit_kv_tokens(8)
+        self.assign_blocks(manager, seq, [7, 2], with_hashes=True)
+        plan = manager.validate_release_unused_tail_blocks(
+            seq,
+            source_kv_num_tokens=8,
+            new_kv_num_tokens=3,
+        )
+        seq.apply_kv_compression(62, 8, 3, 2)
+        manager.blocks[2].ref_count = 2
+        before_apply = self.snapshot(manager, seq)
+
+        with self.assertRaisesRegex(RuntimeError, 'ownership changed'):
+            manager.apply_release_plan(seq, plan)
+
+        self.assertEqual(self.snapshot(manager, seq), before_apply)
+
+    def test_multiple_release_validation_failures_are_atomic(self):
+        manager = BlockManager(8, 4, prefix_cache_enabled=False)
+        seq = Sequence(list(range(8)))
+        seq.commit_kv_tokens(8)
+        self.assign_blocks(manager, seq, [1, 6], with_hashes=True)
+        seq.block_table[1] = 1
+        manager.blocks[1].ref_count = 2
+        manager.hash_to_block_id[999] = 1
+        before = self.snapshot(manager, seq)
+
+        with self.assertRaisesRegex(RuntimeError, 'duplicate IDs'):
+            manager.validate_release_unused_tail_blocks(
+                seq,
+                source_kv_num_tokens=8,
+                new_kv_num_tokens=4,
+            )
+
+        self.assertEqual(self.snapshot(manager, seq), before)
 
     def test_compression_rejects_shared_prefix_blocks(self):
         manager = BlockManager(12, 4, prefix_cache_enabled=False)
@@ -70,7 +281,7 @@ class BlockManagerKVCompressionTests(unittest.TestCase):
         before_hashes = dict(manager.hash_to_block_id)
 
         with self.assertRaisesRegex(RuntimeError, 'request-exclusive'):
-            manager.release_unused_tail_blocks(
+            manager.validate_release_unused_tail_blocks(
                 seq,
                 source_kv_num_tokens=12,
                 new_kv_num_tokens=4,
@@ -94,7 +305,7 @@ class BlockManagerKVCompressionTests(unittest.TestCase):
         with self.assertRaisesRegex(
             ValueError, 'include every scheduled KV token'
         ):
-            manager.release_unused_tail_blocks(
+            manager.validate_release_unused_tail_blocks(
                 seq,
                 source_kv_num_tokens=5,
                 new_kv_num_tokens=4,
@@ -109,7 +320,8 @@ class BlockManagerKVCompressionTests(unittest.TestCase):
         seq.commit_kv_tokens(6)
         self.assign_blocks(manager, seq, [5, 1], with_hashes=True)
 
-        released = manager.release_unused_tail_blocks(
+        released = self.apply_compression(
+            manager,
             seq,
             source_kv_num_tokens=6,
             new_kv_num_tokens=5,
@@ -126,7 +338,8 @@ class BlockManagerKVCompressionTests(unittest.TestCase):
         seq.commit_kv_tokens(3)
         self.assign_blocks(manager, seq, [2], with_hashes=True)
 
-        released = manager.release_unused_tail_blocks(
+        released = self.apply_compression(
+            manager,
             seq,
             source_kv_num_tokens=3,
             new_kv_num_tokens=2,
@@ -142,7 +355,8 @@ class BlockManagerKVCompressionTests(unittest.TestCase):
         seq.commit_kv_tokens(12)
         self.assign_blocks(manager, seq, [8, 2, 6])
 
-        released = manager.release_unused_tail_blocks(
+        released = self.apply_compression(
+            manager,
             seq,
             source_kv_num_tokens=12,
             new_kv_num_tokens=8,
@@ -158,7 +372,8 @@ class BlockManagerKVCompressionTests(unittest.TestCase):
         seq.commit_kv_tokens(5)
         self.assign_blocks(manager, seq, [4, 1])
 
-        released = manager.release_unused_tail_blocks(
+        released = self.apply_compression(
+            manager,
             seq,
             source_kv_num_tokens=5,
             new_kv_num_tokens=0,
@@ -242,7 +457,7 @@ class BlockManagerKVCompressionTests(unittest.TestCase):
         before_used = set(manager.used_block_ids)
 
         with self.assertRaisesRegex(RuntimeError, 'prefix cache disabled'):
-            manager.release_unused_tail_blocks(
+            manager.validate_release_unused_tail_blocks(
                 seq,
                 source_kv_num_tokens=8,
                 new_kv_num_tokens=4,
@@ -325,7 +540,7 @@ class BlockManagerKVCompressionTests(unittest.TestCase):
         before_free = list(manager.free_block_ids)
 
         with self.assertRaisesRegex(RuntimeError, 'duplicate IDs'):
-            manager.release_unused_tail_blocks(
+            manager.validate_release_unused_tail_blocks(
                 seq,
                 source_kv_num_tokens=8,
                 new_kv_num_tokens=4,
