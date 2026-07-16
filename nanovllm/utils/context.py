@@ -2,7 +2,10 @@ from dataclasses import dataclass
 
 import torch
 
-from nanovllm.kv_compression.events import KVCompressionProgress
+from nanovllm.kv_compression.events import (
+    KVCompressionEvent,
+    KVCompressionProgress,
+)
 
 
 @dataclass(slots=True)
@@ -18,6 +21,7 @@ class Context:
     state_indices: torch.Tensor | None = None
     kv_compression_progress: tuple[KVCompressionProgress, ...] = ()
     kv_compression_base_context_lens: torch.Tensor | None = None
+    kv_compression_events: tuple[KVCompressionEvent, ...] = ()
 
     @property
     def has_kv_compression(self) -> bool:

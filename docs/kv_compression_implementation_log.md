@@ -357,3 +357,88 @@ git diff --check
   F and G.
 - No GPU/model, multi-rank TP, multimodal inference or output-quality result is
   claimed.
+
+## Milestone F - 2026-07-16
+
+### Completed
+
+- Bound every allocated K/V cache tensor while indexing only the main language
+  model's real full-attention layers. Dense Qwen layers receive contiguous
+  indices; hybrid Qwen3.5/Qwen3.6 omits GDN layers; auxiliary MTP attention
+  caches remain allocated for the disabled path but receive no compression
+  index.
+- Verified the configured main KV-layer count against the instantiated model
+  before inference. Each bound attention module also receives the total real
+  KV-layer count, compression enable flag and smoothing-window configuration.
+- Added the layer-local compression runtime. After the existing Triton store,
+  it gathers that layer's paged K window, scores the current rotated Q with
+  GQA/MQA-aware SnapKV, enforces required indices, gathers K/V before writing,
+  maps all positions through the request block table and updates only selected
+  rows' physical cache lengths.
+- Wired the full-attention order as `store K/V -> score/compact ->
+  FlashAttention`. A CPU integration test uses the real compactor with a store
+  stub and confirms the just-stored required current K/V is retained and the
+  FlashAttention call observes the reduced `cache_seqlens`.
+- Kept per-layer token choices independent while preserving the request-level
+  target length. Tests use different queries in two real KV layers and confirm
+  different kept positions followed by the same untouched tail.
+- Replaced list-style event side effects with immutable Context tuples. Layer
+  progress is idempotent, and an event is appended exactly once only when all
+  real KV-layer bits are complete. Two requests across two KV layers emit two
+  events only after the second layer.
+- Preserved mixed batches: an unequal-length, unselected row remains byte-for-
+  byte unchanged while another row with a non-contiguous block table compacts.
+- Preserved the disabled Attention path and GDN state. Compression metadata
+  reaching an unbound or auxiliary attention layer is a hard invariant error
+  rather than silently skipping a real KV layer.
+- Added a conditional CUDA test for the combined layer runtime in addition to
+  the existing SnapKV and paged-compaction CUDA parity tests.
+
+### Files added or changed
+
+```text
+nanovllm/kv_compression/runtime.py
+nanovllm/engine/model_runner.py
+nanovllm/layers/attention.py
+nanovllm/utils/context.py
+tests/test_kv_compression_attention.py
+tests/test_kv_compression_runtime.py
+tests/test_kv_compression_context.py
+```
+
+### Commands and real results
+
+```text
+D:\software\python3.11.9\python.exe -m unittest \
+  tests.test_kv_compression_attention \
+  tests.test_kv_compression_runtime -v
+  PASS: 12 tests, 1 CUDA test skipped because CUDA is unavailable
+
+D:\software\python3.11.9\python.exe -m unittest discover -s tests -v
+  PASS: 105 tests, 3 CUDA tests skipped because CUDA is unavailable
+
+D:\software\python3.11.9\python.exe -m compileall -q nanovllm tests examples
+  PASS
+
+git diff --check
+  PASS: no whitespace errors
+```
+
+### Independent review
+
+- No F-local tensor, shape, mapping, GQA/MQA, TP-head grouping or event-order
+  blocker remained after review.
+- The review confirmed that graph replay still bypasses Python compression and
+  that `run()` does not yet extract events. Those are intentional Milestone G
+  blockers and are not presented as completed behavior in this milestone.
+
+### Environment and unverified items
+
+- The real Triton store kernel, FlashAttention call chain and CUDA runtime were
+  not executed. The Attention ordering test substitutes only unavailable GPU
+  boundaries while exercising the real compression runtime between them.
+- The combined CUDA layer test is present but skipped under CPU-only PyTorch.
+- Full-loop scheduler selection, eager gating, TP control-rank event return,
+  scheduler application and block release remain Milestone G work.
+- No GPU/model, multi-rank TP, multimodal inference or output-quality result is
+  claimed.

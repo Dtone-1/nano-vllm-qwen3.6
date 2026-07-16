@@ -4,6 +4,7 @@ import triton
 import triton.language as tl
 
 from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+from nanovllm.kv_compression.runtime import compress_attention_kv_layer_
 from nanovllm.utils.context import get_context
 
 
@@ -55,12 +56,31 @@ class Attention(nn.Module):
         self.scale = scale
         self.num_kv_heads = num_kv_heads
         self.k_cache = self.v_cache = torch.tensor([])
+        self.kv_layer_index = None
+        self.num_kv_layers = 0
+        self.kv_compress_enabled = False
+        self.kv_compress_smoothing_window = 1
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
         if k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
+        if not context.is_prefill and context.has_kv_compression:
+            if not self.kv_compress_enabled or self.kv_layer_index is None:
+                raise RuntimeError(
+                    'compression metadata reached an unbound attention layer'
+                )
+            compress_attention_kv_layer_(
+                q,
+                k_cache,
+                v_cache,
+                context=context,
+                kv_layer_index=self.kv_layer_index,
+                num_kv_layers=self.num_kv_layers,
+                smoothing_window=self.kv_compress_smoothing_window,
+                scale=self.scale,
+            )
         if context.is_prefill:
             if context.block_tables is not None:    # prefix cache
                 k, v = k_cache, v_cache

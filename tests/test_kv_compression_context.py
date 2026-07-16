@@ -102,6 +102,7 @@ class KVCompressionContextTests(unittest.TestCase):
         reset_context()
         self.assertFalse(get_context().has_kv_compression)
         self.assertEqual(get_context().kv_compression_progress, ())
+        self.assertEqual(get_context().kv_compression_events, ())
 
 
 if __name__ == '__main__':

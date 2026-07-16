@@ -54,16 +54,16 @@ Legend: `[x]` complete, `[>]` active, `[ ]` pending.
 
 ## Milestone F - full-attention integration
 
-- [>] Assign explicit indices to real KV layers.
-- [ ] Store, score and compact only full-attention KV caches.
-- [ ] Emit events only after all real KV layers complete.
-- [ ] Preserve the disabled fast path and GDN state.
-- [ ] Commit:
+- [x] Assign explicit indices to real KV layers.
+- [x] Store, score and compact only full-attention KV caches.
+- [x] Emit events only after all real KV layers complete.
+- [x] Preserve the disabled fast path and GDN state.
+- [x] Commit:
   `feat(kv-compress): integrate per-layer compression into full attention`.
 
 ## Milestone G - scheduler/model/engine event loop
 
-- [ ] Schedule periodic eligible requests and propagate them to workers.
+- [>] Schedule periodic eligible requests and propagate them to workers.
 - [ ] Force eager for compression batches and restore graph eligibility.
 - [ ] Return and apply events once on the control rank.
 - [ ] Update physical state, then release tail blocks, then append logical

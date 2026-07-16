@@ -12,6 +12,7 @@ from nanovllm.kv_compression.metadata import (
     build_decode_batch_metadata,
     build_prefill_span,
 )
+from nanovllm.kv_compression.runtime import bind_kv_cache_layers
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
@@ -177,6 +178,16 @@ class ModelRunner:
                 module.k_cache = self.kv_cache[0, layer_id]
                 module.v_cache = self.kv_cache[1, layer_id]
                 layer_id += 1
+        num_main_kv_layers, num_bound_cache_layers = bind_kv_cache_layers(
+            self.model,
+            self.kv_cache,
+            expected_num_kv_layers=config.num_kv_layers,
+            compression_enabled=config.kv_compress_enabled,
+            smoothing_window=config.kv_compress_smoothing_window,
+        )
+        if num_bound_cache_layers != num_kv_layers:
+            raise RuntimeError('not every allocated KV cache layer was bound')
+        config.num_kv_layers = num_main_kv_layers
 
     def allocate_gdn_state(self):
         """Allocate conv_states and recurrent_states pools for GatedDeltaNet layers."""
