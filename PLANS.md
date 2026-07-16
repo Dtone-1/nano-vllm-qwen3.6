@@ -85,13 +85,13 @@ Legend: `[x]` complete, `[>]` active, `[ ]` pending.
 
 ## Milestone I - reproducible benchmark and final audit
 
-- [>] Add disabled/enabled comparison benchmark with structured output.
-- [ ] Report blocks/KV lengths, compression timing/events, TTFT, TPOT,
+- [x] Add disabled/enabled comparison benchmark with structured output.
+- [x] Report blocks/KV lengths, compression timing/events, TTFT, TPOT,
   throughput, latency and greedy quality comparison.
-- [ ] Run every locally executable check without inventing model results.
-- [ ] Independently audit the final diff for all invariants in `AGENTS.md`.
-- [ ] Produce the final implementation report and clean-worktree evidence.
-- [ ] Commit: `bench: add reproducible kv compression evaluation`.
+- [x] Run every locally executable check without inventing model results.
+- [x] Independently audit the final diff for all invariants in `AGENTS.md`.
+- [x] Produce the final implementation report and clean-worktree evidence.
+- [x] Commit: `bench: add reproducible kv compression evaluation`.
 
 ## Baseline command matrix
 
