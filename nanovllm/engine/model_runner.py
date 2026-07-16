@@ -8,6 +8,10 @@ from multiprocessing.shared_memory import SharedMemory
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
+from nanovllm.kv_compression.metadata import (
+    build_decode_batch_metadata,
+    build_prefill_span,
+)
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
@@ -393,11 +397,11 @@ class ModelRunner:
         image_token_mask_parts = [] if has_images else None
 
         for seq in seqs:
-            seqlen = len(seq)
-            start = min(seq.num_cached_tokens, seqlen - 1)
-            seqlen_q = seq.num_scheduled_tokens
-            seqlen_k = seqlen
-            end = start + seqlen_q
+            span = build_prefill_span(seq)
+            start = span.start
+            end = span.end
+            seqlen_q = span.query_length
+            seqlen_k = span.key_length
             seq_token_ids = seq[start:end]
             input_ids.extend(seq_token_ids)
 
@@ -476,19 +480,55 @@ class ModelRunner:
     def prepare_decode(self, seqs: list[Sequence]):
         bs = len(seqs)
         max_blocks = 0
-        for i, seq in enumerate(seqs):
-            self.decode_cpu_input_ids[i] = seq.last_token
-            self.decode_cpu_positions[i] = len(seq) - 1
-            self.decode_cpu_context_lens[i] = len(seq)
-            self.decode_cpu_slot_mapping[i] = seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1
-            if self.config.is_hybrid:
-                self.decode_cpu_state_indices[i] = seq.state_slot_id
-            max_blocks = max(max_blocks, len(seq.block_table))
+        compression_progress = ()
+        decode_metadata = None
+        if self.config.kv_compress_enabled:
+            decode_metadata = build_decode_batch_metadata(
+                seqs,
+                block_size=self.block_size,
+                num_kv_layers=self.config.num_kv_layers,
+                compression_enabled=True,
+            )
+            compression_progress = decode_metadata.compression_progress
+            max_blocks = decode_metadata.max_blocks
+            for i, row in enumerate(decode_metadata.rows):
+                if self.config.is_hybrid and row.state_slot_id < 0:
+                    raise RuntimeError(
+                        'hybrid decode requires an allocated GDN state slot'
+                    )
+                self.decode_cpu_input_ids[i] = row.input_token_id
+                self.decode_cpu_positions[i] = row.logical_position
+                self.decode_cpu_context_lens[i] = (
+                    row.projected_kv_num_tokens
+                )
+                self.decode_cpu_slot_mapping[i] = row.slot
+                if self.config.is_hybrid:
+                    self.decode_cpu_state_indices[i] = row.state_slot_id
+        else:
+            # Preserve the original disabled fast path byte-for-byte in its
+            # logical position, context length and slot calculations.
+            for i, seq in enumerate(seqs):
+                self.decode_cpu_input_ids[i] = seq.last_token
+                self.decode_cpu_positions[i] = len(seq) - 1
+                self.decode_cpu_context_lens[i] = len(seq)
+                self.decode_cpu_slot_mapping[i] = (
+                    seq.block_table[-1] * self.block_size
+                    + seq.last_block_num_tokens
+                    - 1
+                )
+                if self.config.is_hybrid:
+                    self.decode_cpu_state_indices[i] = seq.state_slot_id
+                max_blocks = max(max_blocks, len(seq.block_table))
 
         block_tables_cpu = self.decode_cpu_block_tables[:bs, :max_blocks]
         block_tables_cpu.fill_(-1)
-        for i, seq in enumerate(seqs):
-            for j, block_id in enumerate(seq.block_table):
+        row_block_tables = (
+            (row.block_table for row in decode_metadata.rows)
+            if decode_metadata is not None
+            else (seq.block_table for seq in seqs)
+        )
+        for i, block_table in enumerate(row_block_tables):
+            for j, block_id in enumerate(block_table):
                 block_tables_cpu[i, j] = block_id
 
         input_ids = self.decode_gpu_input_ids[:bs]
@@ -506,7 +546,20 @@ class ModelRunner:
             state_indices_t.copy_(self.decode_cpu_state_indices[:bs], non_blocking=True)
         else:
             state_indices_t = None
-        set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables, state_indices=state_indices_t)
+        compression_base_context_lens = (
+            context_lens.clone() if compression_progress else None
+        )
+        set_context(
+            False,
+            slot_mapping=slot_mapping,
+            context_lens=context_lens,
+            block_tables=block_tables,
+            state_indices=state_indices_t,
+            kv_compression_progress=compression_progress,
+            kv_compression_base_context_lens=(
+                compression_base_context_lens
+            ),
+        )
         return input_ids, positions
 
     def prepare_sample(self, seqs: list[Sequence]):

@@ -274,3 +274,86 @@ git diff --check
   are the next milestones.
 - No GPU/model, multi-rank TP, multimodal inference or output-quality result is
   claimed.
+
+## Milestone E - 2026-07-16
+
+### Completed
+
+- Added frozen/slotted pure prefill and decode metadata records. Decode rows
+  carry the logical RoPE/MRoPE position, physical KV write ordinal, projected
+  FlashAttention cache length, mapped paged-cache slot, block table, hybrid
+  state slot and optional immutable compression progress as distinct values.
+- Added strict compression-enabled staging validation: exactly one scheduled
+  decode token, projected physical length within the logical timeline, exact
+  and unique block-table ownership, request/sequence/batch/source identity,
+  monotonic request IDs and a request window no earlier than the sequence's
+  current uncompressed frontier.
+- Preserved the original compression-disabled decode calculations and staging
+  path. A named regression test confirms the same logical position, context
+  length, block table and last-token slot behavior.
+- Updated `ModelRunner.prepare_decode()` so compression-enabled sequences write
+  the new KV at `kv_num_tokens`, while model positions remain `len(seq) - 1`
+  and FlashAttention sees `kv_num_tokens + 1`. Non-contiguous block IDs are
+  mapped before staging.
+- Extended `Context` with a tuple of immutable progress records and a cloned
+  base-context-length tensor. Layer-local length updates cannot overwrite the
+  request's source lengths, and reset removes all transient progress.
+- Kept TP metadata deterministic through the existing `Sequence` pickle wire
+  format. The scheduler-side and restored worker-side sequence produce equal
+  batch metadata, including the request and real KV-layer count.
+- Preserved hybrid state indexing and added a hard failure when a compression-
+  enabled hybrid decode reaches ModelRunner without an allocated GDN state
+  slot; `-1` can no longer silently alias the final state entry.
+- Corrected Chunked Prefill key metadata. `cu_seqlens_k` now stops at the end
+  of the scheduled/recomputed chunk instead of the full logical sequence, so
+  FlashAttention cannot read allocated but uncomputed future KV entries.
+- Kept old positional `set_context()` call sites compatible while validating
+  decode-only compression metadata shape, dtype, device and batch indices.
+
+### Files added or changed
+
+```text
+nanovllm/kv_compression/metadata.py
+nanovllm/kv_compression/__init__.py
+nanovllm/utils/context.py
+nanovllm/engine/model_runner.py
+tests/test_kv_compression_metadata.py
+tests/test_kv_compression_context.py
+```
+
+### Commands and real results
+
+```text
+D:\software\python3.11.9\python.exe -m unittest \
+  tests.test_kv_compression_metadata \
+  tests.test_kv_compression_context -v
+  PASS: 15/15 tests
+
+D:\software\python3.11.9\python.exe -m unittest discover -s tests -v
+  PASS: 93 tests, 2 CUDA tests skipped because CUDA is unavailable
+
+D:\software\python3.11.9\python.exe -m compileall -q nanovllm tests examples
+  PASS
+
+git diff --check
+  PASS: no whitespace errors
+```
+
+### Review findings fixed before commit
+
+- Rejected a stale request whose window began before
+  `kv_uncompressed_start`; matching source length and request ID alone were not
+  sufficient to prevent recompressing an already-compressed prefix.
+- Rejected missing hybrid state allocation before staging, preventing GDN
+  state index `-1` from addressing the last state slot.
+
+### Environment and unverified items
+
+- Pure CPU tests verify the staging tensors and Context contents with a
+  CPU-backed `ModelRunner` harness. No CUDA copy, FlashAttention kernel or
+  model forward was executed.
+- CUDA Graph eager bypass, layer-local cache compaction, structured event
+  return and scheduler application remain intentionally assigned to Milestones
+  F and G.
+- No GPU/model, multi-rank TP, multimodal inference or output-quality result is
+  claimed.

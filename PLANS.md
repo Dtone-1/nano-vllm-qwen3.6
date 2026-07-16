@@ -45,16 +45,16 @@ Legend: `[x]` complete, `[>]` active, `[ ]` pending.
 
 ## Milestone E - context and decode metadata
 
-- [>] Carry projected physical lengths, block tables and requests in Context.
-- [ ] Keep logical positions separate from physical slots/cache lengths.
-- [ ] Keep TP request serialization identical across ranks.
-- [ ] Add pure metadata construction tests.
-- [ ] Commit:
+- [x] Carry projected physical lengths, block tables and requests in Context.
+- [x] Keep logical positions separate from physical slots/cache lengths.
+- [x] Keep TP request serialization identical across ranks.
+- [x] Add pure metadata construction tests.
+- [x] Commit:
   `feat(kv-compress): prepare decode metadata for compressed contexts`.
 
 ## Milestone F - full-attention integration
 
-- [ ] Assign explicit indices to real KV layers.
+- [>] Assign explicit indices to real KV layers.
 - [ ] Store, score and compact only full-attention KV caches.
 - [ ] Emit events only after all real KV layers complete.
 - [ ] Preserve the disabled fast path and GDN state.
